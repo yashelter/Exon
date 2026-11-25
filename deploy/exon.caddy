@@ -1,41 +1,16 @@
-# Конфиг для подключения в основной Caddy (например, через import /etc/caddy/sites/*.caddy).
-#
-# Отдельный второй поддомен для Exon.Companion НЕ нужен:
-# один музыкальный поддомен (например, music.yourdomain.com) обслуживает сразу оба сервиса в сети caddy_net:
-#   - https://music.yourdomain.com/exon/*  -> exon-companion:5180 (вейвформы, векторы, скипы)
-#   - https://music.yourdomain.com/*       -> exon-navidrome:4533 (стриминг FLAC, Subsonic API и веб-панель)
-#
-# Если Navidrome у тебя УЖЕ настроен на своём поддомене в другом .caddy файле —
-# просто скопируй блок `handle_path /exon/* { ... }` внутрь существующего блока домена Navidrome.
+# Готовый блок для замены секции music.funandchecks.ru в твоём ~/proxy/sites/media.caddy:
 
-{$MUSIC_DOMAIN:music.yourdomain.com} {
-    # Сжимаем JSON/метаданные; аудиопотоки (audio/flac, audio/ogg и т.д.) Caddy автоматически не пережимает
+music.funandchecks.ru {
     encode zstd gzip
 
-    header {
-        X-Content-Type-Options "nosniff"
-        Referrer-Policy "strict-origin-when-cross-origin"
-        -Server
-    }
-
-    # Маршрут микросервиса Exon.Companion (handle_path сам срезает префикс /exon перед проксированием)
     handle_path /exon/* {
         request_body {
-            # Запас под пакетную загрузку профилей с домашнего GPU-индексера
             max_size 64MB
         }
-
-        reverse_proxy exon-companion:5180 {
-            health_uri /api/v1/health
-            health_interval 30s
-        }
+        reverse_proxy exon-companion:5180
     }
 
-    # Все остальные запросы (/rest/*, стриминг, скачивание оригиналов, веб-интерфейс) идут в Navidrome
     handle {
-        reverse_proxy exon-navidrome:4533 {
-            # Отключаем буферизацию ответов прокси для мгновенного старта тяжелых FLAC-потоков
-            flush_interval -1
-        }
+        reverse_proxy navidrome:4533
     }
 }

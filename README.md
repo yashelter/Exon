@@ -14,30 +14,33 @@
 
 ## Быстрый старт
 
-### 1. Развёртывание на сервере в общей сети `caddy_net`
+### 1. Развёртывание на сервере рядом с существующим `~/MediaServer`
 
-1. Скопируй шаблон переменных и заполни путь к музыке и ключ индексера:
+Твой `~/MediaServer/docker-compose.yml` трогать вообще не нужно — `exon-companion` сам подключается к существующему контейнеру `navidrome:4533` внутри `caddy_net`.
+
+1. Склонируй репозиторий в `~/Exon`, создай `.env` и сгенерируй ключ индексера:
    ```bash
+   cd ~/Exon
    cp .env.example .env
-   nano .env
+   sed -i "s/replace_with_long_random_hex_key/$(openssl rand -hex 32)/" .env
+   cat .env
    ```
-2. Подними стек (Navidrome + `exon-companion` с автоматической инициализацией прав томов под `app:1654`):
+2. Запусти `exon-companion`:
    ```bash
    docker compose up -d --build
    ```
-   *(Если Navidrome у тебя уже запущен отдельным контейнером в `caddy_net`, достаточно поднять только компаньон: `docker compose up -d --build exon-companion`, указав имя существующего контейнера в `NAVIDROME_INTERNAL_URL`).*
-3. Подключи `deploy/exon.caddy` в свой Caddy (в DNS добавь одну `A`/`AAAA`-запись под музыкальный поддомен, например `music.yourdomain.com` — второй поддомен для `exon-companion` не нужен, он работает по пути `/exon/*` того же домена).
+3. В `~/proxy/sites/media.caddy` обнови блок `music.funandchecks.ru` по шаблону из `deploy/exon.caddy` и перезагрузи Caddy.
 
-### 2. Индексация треков на домашнем ПК (GPU 12 GB VRAM)
+### 2. Индексация треков на домашнем ПК (GPU 12 GB VRAM + папка Syncthing)
 
-Убедись, что `ffmpeg` доступен в `PATH`, и запусти:
+Укажи локальную папку на ПК (которая синхронизируется у тебя через Syncthing) и запусти:
 ```powershell
 dotnet run -c Release --project Exon.Indexer -- `
-  --music-dir "D:\Music" `
-  --server-url "https://music.yourdomain.com" `
+  --music-dir "D:\Syncthing\Music" `
+  --server-url "https://music.funandchecks.ru" `
   --user "твой_логин" `
   --password "твой_пароль" `
-  --admin-key "твой-секретный-ключ-индексера"
+  --admin-key "ключ_EXON_ADMIN_KEY_из_env"
 ```
 *(Опционально укажи `--onnx-model "D:\Models\audio_embedder.onnx"` для внешней ONNX-модели; без флага используется встроенный 128-мерный многополосный спектрально-модуляционный эмбеддер).*
 
