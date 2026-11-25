@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using Exon.Core.Domain;
+using Exon.Core.Subsonic;
+
+namespace Exon.Core.Companion;
+
+public sealed record ProfileUpsertItemDto(
+    string SubsonicId,
+    string MatchFingerprint,
+    string ProfileBase64);
+
+public sealed record ProfileBatchUpsertRequest(
+    IReadOnlyList<ProfileUpsertItemDto> Items);
+
+public sealed record ProfileBatchUpsertResponse(
+    int UpsertedCount,
+    long LatestVersion);
+
+public sealed record TelemetryEventDto(
+    string SubsonicId,
+    ListenEventType EventType,
+    float ListenedRatio,
+    long TimestampUnix);
+
+public sealed record TelemetryBatchRequest(
+    IReadOnlyList<TelemetryEventDto> Events);
+
+public sealed record CompanionHealthDto(
+    string Status,
+    long IndexedProfileCount,
+    long LatestVersion);
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(ProfileBatchUpsertRequest))]
+[JsonSerializable(typeof(ProfileBatchUpsertResponse))]
+[JsonSerializable(typeof(TelemetryBatchRequest))]
+[JsonSerializable(typeof(CompanionHealthDto))]
+[JsonSerializable(typeof(List<UserTrackAffinity>))]
+public partial class CompanionJsonContext : JsonSerializerContext
+{
+}
+
+/// <summary>
+/// Client for Exon.Companion API mounted behind Caddy (e.g. https://domain.tld/exon).
+/// Reuses existing Navidrome Subsonic credentials for transparent authentication.
+/// </summary>
+public sealed class CompanionApiClient
+{
+    private readonly HttpClient _http;
+    private SubsonicCredentials? _credentials;
+    private string? _companionBaseUrl;
+    private string? _adminApiKey;
+
+    public CompanionApiClient(HttpClient httpClient)
+    {
+        _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+    }
+
+    public void Configure(SubsonicCredentials credentials, string? customCompanionBaseUrl = null, string? adminApiKey = null)
+    {
+        _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
+        _companionBaseUrl = string.IsNullOrWhiteSpace(customCompanionBaseUrl)
+            ? $"{credentials.NormalizedBaseUrl}/exon"
+            : customCompanionBaseUrl.Trim().TrimEnd('/');
+        _adminApiKey = adminApiKey;
+    }
+
+    public async Task<CompanionHealthDto?> GetHealthAsync(CancellationToken ct = default)
+    {
+        using var req = CreateRequest(HttpMethod.Get, "/api/v1/health", includeAdminKey: false);
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            return null;
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return await JsonSerializer.DeserializeAsync(stream, CompanionJsonContext.Default.CompanionHealthDto, ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Downloads all new/updated 432-byte track profiles since the given monotonic version in one binary request.
+    /// </summary>
+    public async Task<(long LatestVersion, List<(string SubsonicId, string MatchFingerprint, long Version, TrackAudioProfile Profile)> Items)>
+        FetchProfilesDeltaAsync(long sinceVersion, CancellationToken ct = default)
+    {
+        string path = $"/api/v1/profiles/delta?sinceVersion={sinceVersion.ToString(CultureInfo.InvariantCulture)}";
+        using var req = CreateRequest(HttpMethod.Get, path, includeAdminKey: false);
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        await netStream.CopyToAsync(ms, ct).ConfigureAwait(false);
+        ms.Position = 0;
+        return TrackAudioProfile.ReadDeltaBatch(ms);
+    }
+
+    public async Task<ProfileBatchUpsertResponse> UploadProfilesBatchAsync(
+        IReadOnlyList<(string SubsonicId, string MatchFingerprint, TrackAudioProfile Profile)> batch,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+
+        var items = new List<ProfileUpsertItemDto>(batch.Count);
+        foreach (var entry in batch)
+        {
+            items.Add(new ProfileUpsertItemDto(
+                entry.SubsonicId,
+                entry.MatchFingerprint,
+                Convert.ToBase64String(entry.Profile.ToBytes())));
+        }
+
+        string json = JsonSerializer.Serialize(
+            new ProfileBatchUpsertRequest(items),
+            CompanionJsonContext.Default.ProfileBatchUpsertRequest);
+
+        using var req = CreateRequest(HttpMethod.Put, "/api/v1/admin/profiles", includeAdminKey: true);
+        req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return (await JsonSerializer.DeserializeAsync(
+            stream,
+            CompanionJsonContext.Default.ProfileBatchUpsertResponse,
+            ct).ConfigureAwait(false))!;
+    }
+
+    public async Task PushTelemetryBatchAsync(IReadOnlyList<TelemetryEventDto> events, CancellationToken ct = default)
+    {
+        if (events is null || events.Count == 0)
+            return;
+
+        string json = JsonSerializer.Serialize(
+            new TelemetryBatchRequest(events),
+            CompanionJsonContext.Default.TelemetryBatchRequest);
+
+        using var req = CreateRequest(HttpMethod.Post, "/api/v1/telemetry/batch", includeAdminKey: false);
+        req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+    }
+
+    public async Task<List<UserTrackAffinity>> FetchServerAffinitiesAsync(CancellationToken ct = default)
+    {
+        using var req = CreateRequest(HttpMethod.Get, "/api/v1/telemetry/affinities", includeAdminKey: false);
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return (await JsonSerializer.DeserializeAsync(
+            stream,
+            CompanionJsonContext.Default.ListUserTrackAffinity,
+            ct).ConfigureAwait(false)) ?? new List<UserTrackAffinity>();
+    }
+
+    private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath, bool includeAdminKey)
+    {
+        if (_credentials is null || string.IsNullOrWhiteSpace(_companionBaseUrl))
+            throw new InvalidOperationException("CompanionApiClient is not configured.");
+
+        var (salt, token) = _credentials.CreateAuthToken();
+        var req = new HttpRequestMessage(method, $"{_companionBaseUrl}{relativePath}");
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
+        req.Headers.TryAddWithoutValidation("X-Subsonic-User", _credentials.Username);
+        req.Headers.TryAddWithoutValidation("X-Subsonic-Token", token);
+        req.Headers.TryAddWithoutValidation("X-Subsonic-Salt", salt);
+
+        if (includeAdminKey && !string.IsNullOrWhiteSpace(_adminApiKey))
+        {
+            req.Headers.TryAddWithoutValidation("X-Exon-Admin-Key", _adminApiKey);
+        }
+
+        return req;
+    }
+}

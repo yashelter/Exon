@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Exon.Android/Exon.Android.csproj" />
+  <Project Path="Exon.Companion/Exon.Companion.csproj" />
+  <Project Path="Exon.Core.Tests/Exon.Core.Tests.csproj" />
+  <Project Path="Exon.Core/Exon.Core.csproj" />
+  <Project Path="Exon.Indexer/Exon.Indexer.csproj" />
+</Solution>

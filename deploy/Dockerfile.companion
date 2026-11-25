@@ -1,0 +1,26 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
+WORKDIR /src
+
+COPY Exon.Core/Exon.Core.csproj Exon.Core/
+COPY Exon.Companion/Exon.Companion.csproj Exon.Companion/
+RUN dotnet restore Exon.Companion/Exon.Companion.csproj
+
+COPY Exon.Core/ Exon.Core/
+COPY Exon.Companion/ Exon.Companion/
+RUN dotnet publish Exon.Companion/Exon.Companion.csproj -c Release -o /app/publish /p:UseAppHost=false
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
+# curl для docker healthcheck; работа строго из-под непривилегированного пользователя app (UID 1654)
+RUN apk add --no-cache curl && mkdir -p /data && chown -R app:app /data
+
+WORKDIR /app
+USER app
+
+ENV ASPNETCORE_ENVIRONMENT=Production \
+    ASPNETCORE_URLS=http://+:5180 \
+    DOTNET_gcServer=0 \
+    EXON_DATA_DIR=/data
+
+EXPOSE 5180
+COPY --from=build --chown=app:app /app/publish .
+ENTRYPOINT ["dotnet", "Exon.Companion.dll"]

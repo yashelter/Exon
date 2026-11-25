@@ -1,0 +1,107 @@
+services:
+  # Разовая подготовка прав тома SQLite под непривилегированного пользователя app (1654:1654),
+  # по аналогии с app-volume-init из твоего основного стека.
+  exon-volume-init:
+    image: exon-companion
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.companion
+    user: root
+    network_mode: none
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        mkdir -p /data &&
+        chown -R 1654:1654 /data &&
+        chmod 700 /data &&
+        mkdir -p /navidrome-data &&
+        chown -R ${NAVIDROME_UID:-1000}:${NAVIDROME_GID:-1000} /navidrome-data
+    volumes:
+      - exon-companion-data:/data
+      - navidrome-data:/navidrome-data
+
+  # Сервер потоковой музыки Navidrome (если он уже поднят у тебя в другом compose —
+  # этот сервис можно закомментировать и указать его имя контейнера в NAVIDROME_INTERNAL_URL).
+  exon-navidrome:
+    image: deluan/navidrome:latest
+    container_name: exon-navidrome
+    restart: always
+    user: "${NAVIDROME_UID:-1000}:${NAVIDROME_GID:-1000}"
+    mem_limit: 512m
+    cpus: 1.0
+    depends_on:
+      exon-volume-init:
+        condition: service_completed_successfully
+    environment:
+      ND_MUSICFOLDER: /music
+      ND_DATAFOLDER: /data
+      ND_PORT: 4533
+      ND_LOGLEVEL: info
+      ND_SCANSCHEDULE: "@every 1h"
+      ND_SESSIONTIMEOUT: 720h
+      ND_ENABLETRANSCODINGCONFIG: "true"
+      ND_ENABLEDOWNLOADS: "true"
+      ND_BASEURL: ""
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4533/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    expose:
+      - "4533"
+    volumes:
+      - navidrome-data:/data
+      # Папка с музыкой монтируется строго Read-Only (:ro), исходные файлы никогда не изменяются
+      - ${MUSIC_HOST_PATH:?Set MUSIC_HOST_PATH in .env}:/music:ro
+    networks:
+      - default
+      - exon_internal
+      - caddy_net
+
+  # Лёгкий .NET 10 сервис хранения вейвформ, 128D векторов и статистики скипов (~40 МБ RAM).
+  # Наружу порты на хост не пробрасываются — трафик идёт только через caddy_net.
+  exon-companion:
+    container_name: exon-companion
+    image: exon-companion
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.companion
+    restart: always
+    user: app
+    mem_limit: 128m
+    cpus: 0.5
+    depends_on:
+      exon-volume-init:
+        condition: service_completed_successfully
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Production
+      - ASPNETCORE_URLS=http://+:${COMPANION_INTERNAL_PORT:-5180}
+      # Внутренний адрес контейнера Navidrome для прозрачной проверки логина/токена клиента
+      - NAVIDROME_INTERNAL_URL=${NAVIDROME_INTERNAL_URL:-http://exon-navidrome:4533}
+      # Ключ для загрузки готовых эмбеддингов и вейвформ с домашнего ПК (Exon.Indexer)
+      - EXON_ADMIN_KEY=${EXON_ADMIN_KEY:?Set EXON_ADMIN_KEY in .env}
+      - EXON_DATA_DIR=/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${COMPANION_INTERNAL_PORT:-5180}/api/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    expose:
+      - "${COMPANION_INTERNAL_PORT:-5180}"
+    volumes:
+      - exon-companion-data:/data
+    networks:
+      - exon_internal
+      - caddy_net
+
+volumes:
+  navidrome-data:
+  exon-companion-data:
+
+networks:
+  exon_internal:
+    internal: true
+  caddy_net:
+    external: true
