@@ -92,7 +92,8 @@ jobs:
             fi
           done
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/exon.keystore"
-          keytool -list -keystore "$RUNNER_TEMP/exon.keystore" +            -storepass:env KEYSTORE_PASS -alias "$KEY_ALIAS" > /dev/null
+          keytool -list -keystore "$RUNNER_TEMP/exon.keystore" \
+            -storepass:env KEYSTORE_PASS -alias "$KEY_ALIAS" > /dev/null
 
       - name: Publish signed APK
         env:
@@ -102,7 +103,19 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          dotnet publish Exon.Android/Exon.Android.csproj +            -c Release -f net10.0-android +            -p:AndroidPackageFormats=apk +            -p:ApplicationDisplayVersion="$VERSION" +            -p:ApplicationVersion="$VERSION_CODE" +            -p:Version="$VERSION" +            -p:GitHubRepository="$RELEASE_REPOSITORY" +            -p:AndroidKeyStore=true +            -p:AndroidSigningKeyStore="$RUNNER_TEMP/exon.keystore" +            -p:AndroidSigningStorePass=env:KEYSTORE_PASS +            -p:AndroidSigningKeyAlias="$KEY_ALIAS" +            -p:AndroidSigningKeyPass=env:KEY_PASS +            -o publish/android
+          dotnet publish Exon.Android/Exon.Android.csproj \
+            -c Release -f net10.0-android \
+            -p:AndroidPackageFormats=apk \
+            -p:ApplicationDisplayVersion="$VERSION" \
+            -p:ApplicationVersion="$VERSION_CODE" \
+            -p:Version="$VERSION" \
+            -p:GitHubRepository="$RELEASE_REPOSITORY" \
+            -p:AndroidKeyStore=true \
+            -p:AndroidSigningKeyStore="$RUNNER_TEMP/exon.keystore" \
+            -p:AndroidSigningStorePass=env:KEYSTORE_PASS \
+            -p:AndroidSigningKeyAlias="$KEY_ALIAS" \
+            -p:AndroidSigningKeyPass=env:KEY_PASS \
+            -o publish/android
 
       - name: Verify signature and prepare release asset
         env:
