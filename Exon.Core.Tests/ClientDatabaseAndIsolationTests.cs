@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using Exon.Core.Domain;
 using Exon.Core.Storage;
+using Exon.Core.YouTube;
 using Xunit;
 
 namespace Exon.Core.Tests;
@@ -109,6 +110,163 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
         var candidates = _db.SelectYouTubeEvictionCandidates(maxQuotaBytes: 6 * gb);
         Assert.Single(candidates);
         Assert.Equal(watchedOld.Id, candidates[0].TrackId);
+    }
+
+    [Fact]
+    public void YouTubeDownloadJobs_SurviveReopenAndLimitRetries()
+    {
+        int id = Assert.IsType<int>(_db.TryCreateYouTubeJob("video123", 3));
+        Assert.Null(_db.TryCreateYouTubeJob("video123", 1));
+
+        using ExonClientDatabase reopened = new(_tempDbPath);
+        Assert.Equal([new PendingYouTubeDownloadJob(id, false)], reopened.GetPendingYouTubeJobs());
+        Assert.Equal(new YouTubeDownloadJob(id, "video123", 3), reopened.StartYouTubeJob(id));
+        Assert.Equal([new PendingYouTubeDownloadJob(id, true)], reopened.GetPendingYouTubeJobs());
+        Assert.True(reopened.TryRetryYouTubeJob(id, 1));
+        Assert.False(reopened.TryRetryYouTubeJob(id, 1));
+
+        reopened.RemoveYouTubeJob(id);
+        Assert.False(_db.HasYouTubeJob(id));
+        Assert.NotEqual(id, _db.TryCreateYouTubeJob("video123", 1));
+    }
+
+    [Fact]
+    public void PublishYouTubeDownload_ReplacesFilesAndPreservesPlaybackState()
+    {
+        TrackDescriptor original = MakeYtTrack("video123", isFavorite: true) with { PlayCount = 5 };
+        YouTubeDownloadRecord record = new(original.Id, original.ExternalId, original.Title, original.Artist,
+            600_000, original.LocalFilePath!, original.LocalVideoFilePath, 200, 12_000, 1.5f, false, 1, 2);
+        _db.SaveCompletedYouTubeDownload(original, record);
+
+        TrackDescriptor replacement = original with
+        {
+            LocalFilePath = "/yt/new.webm", LocalVideoFilePath = null, IsFavorite = false, PlayCount = 0
+        };
+        int jobId = _db.TryCreateYouTubeJob(original.ExternalId, 1)!.Value;
+        Assert.True(_db.SaveCompletedYouTubeDownload(replacement, record with
+        {
+            AudioFilePath = replacement.LocalFilePath!, VideoFilePath = null,
+            TotalBytes = 100, LastPositionMs = 0, PreferredSpeed = 1f, DownloadedAtUnix = 3
+        }, jobId));
+        Assert.False(_db.HasYouTubeJob(jobId));
+
+        TrackDescriptor savedTrack = Assert.IsType<TrackDescriptor>(_db.GetTrackById(original.Id));
+        YouTubeDownloadRecord savedRecord = Assert.IsType<YouTubeDownloadRecord>(_db.GetYouTubeDownload(original.Id));
+        Assert.Equal(replacement.LocalFilePath, savedTrack.LocalFilePath);
+        Assert.Equal(replacement.LocalFilePath, savedRecord.AudioFilePath);
+        Assert.Null(savedTrack.LocalVideoFilePath);
+        Assert.True(savedTrack.IsFavorite);
+        Assert.Equal(5, savedTrack.PlayCount);
+        Assert.Equal(12_000, savedRecord.LastPositionMs);
+        Assert.Equal(1.5f, savedRecord.PreferredSpeed);
+        Assert.Equal(3, savedRecord.DownloadedAtUnix);
+    }
+
+    [Fact]
+    public void PublishYouTubeDownload_RollsBackTrackOnRecordConflict()
+    {
+        TrackDescriptor original = MakeYtTrack("video123", isFavorite: false);
+        YouTubeDownloadRecord record = new(original.Id, original.ExternalId, original.Title, original.Artist,
+            600_000, original.LocalFilePath!, original.LocalVideoFilePath, 200, 0, 1f, false, 1, 1);
+        _db.SaveCompletedYouTubeDownload(original, record);
+
+        TrackDescriptor other = MakeYtTrack("other", isFavorite: false);
+        int jobId = _db.TryCreateYouTubeJob(other.ExternalId, 1)!.Value;
+        Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() =>
+            _db.SaveCompletedYouTubeDownload(other, record with { TrackId = other.Id }, jobId));
+        Assert.True(_db.HasYouTubeJob(jobId));
+        Assert.Null(_db.GetTrackById(other.Id));
+        Assert.NotNull(_db.GetYouTubeDownload(original.Id));
+    }
+
+    [Fact]
+    public void YouTubeCookieFormatter_ParsesMergesDetectsAuthAndWritesNetscapeFormat()
+    {
+        var anonymous = YouTubeCookieFormatter.ParseCookieHeaders([
+            "VISITOR_INFO1_LIVE=abc123; PREF=tz=Europe.Moscow&f6=40000; SOCS=CAISEwgDEgk=="
+        ]);
+        Assert.Equal(3, anonymous.Count);
+        Assert.Equal("tz=Europe.Moscow&f6=40000", anonymous["PREF"]);
+        Assert.False(YouTubeCookieFormatter.HasAuthenticationCookies(anonymous));
+
+        var signedIn = YouTubeCookieFormatter.ParseCookieHeaders([
+            "SAPISID=sapi1/xyz; __Secure-3PSID=psid3; PREF=from_www; BAD\tKEY=skip",
+            "PREF=from_mobile; __Host-GAPS=hostval; LOGIN_INFO=AFmm123"
+        ]);
+        Assert.Equal("from_www", signedIn["PREF"]);
+        Assert.False(signedIn.ContainsKey("BAD\tKEY"));
+        Assert.True(YouTubeCookieFormatter.HasAuthenticationCookies(signedIn));
+
+        string netscape = YouTubeCookieFormatter.FormatNetscapeFile(
+            signedIn,
+            new DateTimeOffset(2026, 11, 25, 12, 0, 0, TimeSpan.Zero));
+        Assert.StartsWith("# Netscape HTTP Cookie File\n", netscape);
+        Assert.Contains(".youtube.com\tTRUE\t/\tTRUE\t", netscape);
+        Assert.Contains("\tSAPISID\tsapi1/xyz\n", netscape);
+        Assert.Contains("www.youtube.com\tFALSE\t/\tTRUE\t", netscape);
+        Assert.Contains("\t__Host-GAPS\thostval\n", netscape);
+
+        string? auth = YouTubeCookieFormatter.BuildYoutubeAuthorizationHeader(
+            new Dictionary<string, string>
+            {
+                ["SAPISID"] = "sapi1/xyz",
+                ["__Secure-1PAPISID"] = "sapi1p/abc",
+                ["__Secure-3PAPISID"] = "sapi3p/def"
+            },
+            "https://www.youtube.com",
+            DateTimeOffset.FromUnixTimeSeconds(1700000000));
+        Assert.NotNull(auth);
+        Assert.Contains("SAPISIDHASH 1700000000_", auth);
+        Assert.Contains("SAPISID1PHASH 1700000000_", auth);
+        Assert.Contains("SAPISID3PHASH 1700000000_", auth);
+        Assert.DoesNotMatch("[A-F]", auth.Replace("SAPISIDHASH", "").Replace("SAPISID1PHASH", "").Replace("SAPISID3PHASH", ""));
+
+        string? authFallback = YouTubeCookieFormatter.BuildYoutubeAuthorizationHeader(
+            new Dictionary<string, string> { ["__Secure-3PAPISID"] = "sapi3p/only" },
+            "https://www.youtube.com",
+            DateTimeOffset.FromUnixTimeSeconds(1700000000));
+        Assert.NotNull(authFallback);
+        Assert.Contains("SAPISIDHASH 1700000000_", authFallback);
+        Assert.Contains("SAPISID3PHASH 1700000000_", authFallback);
+    }
+
+    [Fact]
+    public void YouTubeCookieFormatter_ExtractsClientNameAndParsesPlayability()
+    {
+        byte[] req = System.Text.Encoding.UTF8.GetBytes("""
+            {"videoId":"oXAoxiYvquM","context":{"client":{"clientName":"ANDROID","clientVersion":"21.26.364"}}}
+            """);
+        string? client = YouTubeCookieFormatter.ExtractInnertubeClientName(req);
+        Assert.Equal("ANDROID", client);
+        Assert.True(YouTubeCookieFormatter.IsNativeNonWebClient(client));
+        Assert.True(YouTubeCookieFormatter.IsNativeNonWebClient("VISIONOS"));
+        Assert.False(YouTubeCookieFormatter.IsNativeNonWebClient("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
+        Assert.False(YouTubeCookieFormatter.IsNativeNonWebClient(null));
+
+        byte[] okJson = System.Text.Encoding.UTF8.GetBytes("""
+            {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"oXAoxiYvquM"},"streamingData":{"formats":[]}}
+            """);
+        YouTubePlayerPlayability ok = YouTubeCookieFormatter.ParsePlayerPlayability(okJson);
+        Assert.True(ok.IsOk);
+        Assert.True(ok.IsAvailable);
+        Assert.True(ok.HasStreamingData);
+
+        byte[] loginReqJson = System.Text.Encoding.UTF8.GetBytes("""
+            {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}
+            """);
+        YouTubePlayerPlayability loginReq = YouTubeCookieFormatter.ParsePlayerPlayability(loginReqJson);
+        Assert.False(loginReq.IsOk);
+        Assert.False(loginReq.IsAvailable);
+        Assert.Equal("LOGIN_REQUIRED", loginReq.Status);
+        Assert.Contains("not a bot", loginReq.Reason);
+
+        byte[] unplayableWithDetails = System.Text.Encoding.UTF8.GetBytes("""
+            {"playabilityStatus":{"status":"UNPLAYABLE","messages":["Video unavailable on this client"]},"videoDetails":{"videoId":"oXAoxiYvquM"}}
+            """);
+        YouTubePlayerPlayability unplayable = YouTubeCookieFormatter.ParsePlayerPlayability(unplayableWithDetails);
+        Assert.False(unplayable.IsOk);
+        Assert.True(unplayable.IsAvailable);
+        Assert.Equal("Video unavailable on this client", unplayable.Reason);
     }
 
     private static TrackDescriptor MakeYtTrack(string vid, bool isFavorite) => new(

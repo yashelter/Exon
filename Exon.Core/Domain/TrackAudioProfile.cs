@@ -248,8 +248,9 @@ public static class ReplayGainCalculator
 public static class WaveformQuantizer
 {
     /// <summary>
-    /// Converts raw linear RMS values per bucket into perceptual dBFS bars [8..255]
-    /// normalized relative to the track's 98th percentile loudness so quiet vs loud dynamics stand out cleanly.
+    /// Converts raw linear energy buckets into high-contrast perceptual waveform bars [8..255]
+    /// using peak-preserving resampling, adaptive quiet-floor stretching, and a power-law dynamic curve
+    /// so verse / breakdown / chorus cycles remain clearly distinct even on loudness-mastered tracks.
     /// </summary>
     public static byte[] QuantizeRmsBuckets(ReadOnlySpan<float> rmsBuckets)
     {
@@ -269,35 +270,43 @@ public static class WaveformQuantizer
             int end = Math.Clamp((int)MathF.Ceiling(endF), start + 1, rmsBuckets.Length);
 
             float sumSq = 0f;
+            float localMax = 0f;
             int count = 0;
             for (int j = start; j < end; j++)
             {
                 float v = MathF.Max(0f, rmsBuckets[j]);
                 sumSq += v * v;
+                if (v > localMax) localMax = v;
                 count++;
             }
 
-            resampled[i] = count > 0 ? MathF.Sqrt(sumSq / count) : 0f;
+            float rms = count > 0 ? MathF.Sqrt(sumSq / count) : 0f;
+            // Peak-preserving envelope keeps rhythmic hits sharp instead of smearing them flat
+            resampled[i] = (rms * 0.65f) + (localMax * 0.35f);
         }
 
         Span<float> sorted = stackalloc float[TrackAudioProfile.WaveformBarCount];
         resampled.CopyTo(sorted);
         sorted.Sort();
-        float referencePeak = MathF.Max(sorted[(int)(TrackAudioProfile.WaveformBarCount * 0.98f)], 1e-5f);
 
-        const float minDb = -42f;
+        float referencePeak = MathF.Max(sorted[(int)(TrackAudioProfile.WaveformBarCount * 0.97f)], 1e-5f);
+        // Adaptive floor lifts contrast on compressed masters while keeping true silence at minimum height
+        float p12 = sorted[(int)(TrackAudioProfile.WaveformBarCount * 0.12f)];
+        float quietFloor = MathF.Min(p12 * 0.55f, referencePeak * 0.35f);
+        float span = MathF.Max(referencePeak - quietFloor, referencePeak * 0.25f);
+
         for (int i = 0; i < TrackAudioProfile.WaveformBarCount; i++)
         {
-            float normalized = resampled[i] / referencePeak;
-            if (normalized <= 1e-5f)
+            float v = resampled[i];
+            if (v <= referencePeak * 0.015f)
             {
                 result[i] = 8;
                 continue;
             }
 
-            float db = 20f * MathF.Log10(MathF.Min(normalized, 1.25f));
-            float mapped = (db - minDb) / (0f - minDb); // 0..1
-            int byteVal = (int)MathF.Round(8f + Math.Clamp(mapped, 0f, 1f) * 247f);
+            float linear = Math.Clamp((v - quietFloor) / span, 0f, 1.05f);
+            float shaped = MathF.Pow(Math.Clamp(linear, 0f, 1f), 1.22f);
+            int byteVal = (int)MathF.Round(8f + shaped * 247f);
             result[i] = (byte)Math.Clamp(byteVal, 8, 255);
         }
 

@@ -75,6 +75,49 @@ public sealed class SmartQueueSelectorTests
     }
 
     [Fact]
+    public void SeedFromManualPick_TreatsOutgoingAsCompleted_AndPrioritizesPickedCluster()
+    {
+        var candidates = new List<TrackDescriptor>();
+        var profiles = new Dictionary<string, TrackAudioProfile>();
+
+        // Cluster A (dim 0): Synthwave
+        for (int i = 0; i < 6; i++)
+        {
+            var tr = MakeTrack($"a{i}", $"Synth {i}", 124f);
+            candidates.Add(tr);
+            profiles[tr.Id] = MakeBasisProfile(primaryDim: 0, secondaryDim: 1, secWeight: 0.08f * i, bpm: 124f);
+        }
+
+        // Cluster B (dim 10): Ambient Jazz
+        for (int i = 0; i < 6; i++)
+        {
+            var tr = MakeTrack($"b{i}", $"Jazz {i}", 86f);
+            candidates.Add(tr);
+            profiles[tr.Id] = MakeBasisProfile(primaryDim: 10, secondaryDim: 11, secWeight: 0.08f * i, bpm: 86f);
+        }
+
+        var selector = new SmartQueueSelector();
+        selector.SeedFromAnchorTrack(candidates[0], profiles[candidates[0].Id]);
+
+        // User taps a Cluster B track while Cluster A was playing -> outgoing A is treated as completed (not repelled),
+        // and B becomes dominant anchor so upcoming Smart Queue immediately shifts to Cluster B.
+        selector.SeedFromManualPick(
+            pickedTrack: candidates[6],
+            pickedProfile: profiles[candidates[6].Id],
+            previousTrack: candidates[0],
+            previousProfile: profiles[candidates[0].Id]);
+
+        var next = selector.SelectNextTracks(candidates, profiles, null, candidates[6], count: 4, deterministicSeed: 7);
+
+        Assert.All(next, t => Assert.StartsWith("nav:b", t.Id));
+        Assert.Equal(0, selector.ActiveSkipRepulsionCount);
+        Assert.NotEmpty(selector.InfluenceHistory);
+        Assert.Contains(selector.InfluenceHistory, e => e.Kind.Contains("Выбран", StringComparison.Ordinal));
+        Assert.Contains(selector.InfluenceHistory, e => e.Kind.Contains("Завершён", StringComparison.Ordinal));
+        Assert.All(next, t => Assert.True(selector.LastScores.ContainsKey(t.Id)));
+    }
+
+    [Fact]
     public void SmartQueue_10000TracksSelection_CompletesInMilliseconds()
     {
         const int count = 10_000;

@@ -3,43 +3,49 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using Android.Content;
 using Android.OS;
+using Android.Util;
 using AndroidX.Media3.Common;
 using AndroidX.Media3.Database;
 using AndroidX.Media3.DataSource;
 using AndroidX.Media3.DataSource.Cache;
 using AndroidX.Media3.ExoPlayer;
 using AndroidX.Media3.ExoPlayer.Source;
+using AndroidX.Media3.Session;
 using Exon.Android.Audio;
+using Exon.Android.Diagnostics;
 using Exon.Android.Sections.Navidrome;
+using Exon.Android.UI;
 using Exon.Core.Domain;
 using Exon.Core.SmartQueue;
 using Exon.Core.Storage;
 using Exon.Core.Subsonic;
+using Google.Common.Util.Concurrent;
 
 namespace Exon.Android.Playback;
 
 /// <summary>
-/// Battery-first Media3 ExoPlayer controller:
-/// - Hardware Audio Offload at 1.0x speed (main CPU sleeps while audio DSP decodes)
-/// - 512 MB Burst Read-Ahead CacheDataSource so cellular/Wi-Fi radios return to idle quickly
-/// - Bit-clean linear ReplayGain volume scaling with peak protection
-/// - Gapless multi-item queue + MergingMediaSource for split video+audio YouTube files (zero FFmpeg)
-/// - Automatic C.TrackTypeVideo disable on screen-off / background (outside PiP)
-/// - Strict 3-section queue, speed, and millisecond position isolation
+/// Thread-safe, crash-proof Media3 ExoPlayer controller:
+/// - Connects via Media3 MediaController so ExonMediaSessionService automatically posts and maintains
+///   the system notification shade player (SeekBar, Cover Art, Title, Transport Controls) in background.
+/// - Enforces strict MainLooper access on all IExoPlayer operations.
+/// - Recovers gracefully in OnPlayerError (auto-fallback from hardware offload to standard PCM).
+/// - Disables C.TrackTypeVideo on screen-off / background without touching audio sink on music tracks.
 /// </summary>
 public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 {
-    private const long StreamCacheBytes = 512L * 1024L * 1024L; // 512 MB burst ring buffer
-    private const int Media3PlayerStateIdle = 1;               // androidx.media3.common.Player.STATE_IDLE
-    private const int Media3TransitionReasonAuto = 1;          // androidx.media3.common.Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+    private const long StreamCacheBytes = 512L * 1024L * 1024L;
+    private const int Media3PlayerStateIdle = 1;
+    private const int Media3TransitionReasonAuto = 1;
 
     private readonly Context _context;
     private readonly ExonClientDatabase _db;
     private readonly OpenSubsonicClient _subsonic;
     private readonly NavidromeSyncService _navidromeSync;
     private readonly LocalWaveformExtractor _waveformExtractor;
+    private readonly CoverArtLoader _coverArtLoader;
     private readonly SmartQueueSelector _smartSelector;
     private readonly Handler _mainHandler;
     private readonly Action _youtubeCheckpointAction;
@@ -49,6 +55,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     private readonly DefaultDataSource.Factory _localDataSourceFactory;
     private readonly IExoPlayer _player;
     private readonly ScreenPowerReceiver _screenReceiver;
+    private IListenableFuture? _mediaControllerFuture;
 
     private readonly List<TrackDescriptor> _activeQueue = new();
     private MediaSection _activeSection = MediaSection.Navidrome;
@@ -61,9 +68,11 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     private bool _isReplayGainEnabled = true;
     private bool _isVideoSurfaceVisible;
     private bool _isScreenOn = true;
+    private bool _disableAudioOffloadFallback;
 
     public event Action? StateChanged;
     public event Action<TrackDescriptor?, TrackAudioProfile?>? CurrentTrackChanged;
+    public event Action<string>? PlaybackErrorOccurred;
 
     public IExoPlayer Player => _player;
     public MediaSection ActiveSection => _activeSection;
@@ -72,14 +81,18 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     public bool IsSmartOrderEnabled => _isSmartOrderEnabled;
     public float PlaybackSpeed => _playbackSpeed;
     public RepeatMode RepeatMode => _repeatMode;
+
     public bool IsReplayGainEnabled
     {
         get => _isReplayGainEnabled;
         set
         {
             _isReplayGainEnabled = value;
-            ApplyReplayGainForCurrentTrack();
-            StateChanged?.Invoke();
+            RunOnMainLooper(() =>
+            {
+                ApplyReplayGainForCurrentTrack();
+                StateChanged?.Invoke();
+            });
         }
     }
 
@@ -89,6 +102,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         OpenSubsonicClient subsonic,
         NavidromeSyncService navidromeSync,
         LocalWaveformExtractor waveformExtractor,
+        CoverArtLoader coverArtLoader,
         SmartQueueSelector smartSelector)
     {
         _context = context;
@@ -96,6 +110,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         _subsonic = subsonic;
         _navidromeSync = navidromeSync;
         _waveformExtractor = waveformExtractor;
+        _coverArtLoader = coverArtLoader;
         _smartSelector = smartSelector;
         _mainHandler = new Handler(Looper.MainLooper!);
         _youtubeCheckpointAction = OnYouTubePositionCheckpoint;
@@ -113,25 +128,25 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             .SetAllowCrossProtocolRedirects(true)
             .SetConnectTimeoutMs(15_000)
             .SetReadTimeoutMs(30_000)
-            .SetUserAgent("Exon/1.0 (.NET 10 Android)");
+            .SetUserAgent("Exon/1.1 (.NET 10 Android)");
 
-        _localDataSourceFactory = new DefaultDataSource.Factory(context, httpFactory);
+        _localDataSourceFactory = new DefaultDataSource.Factory(context, httpFactory!);
         _cachedDataSourceFactory = new CacheDataSource.Factory()
             .SetCache(_streamCache)
             .SetUpstreamDataSourceFactory(_localDataSourceFactory)
-            .SetFlags(CacheDataSource.FlagIgnoreCacheOnError);
+            .SetFlags(CacheDataSource.FlagIgnoreCacheOnError)!;
 
         var audioAttrs = new AudioAttributes.Builder()
-            .SetUsage(C.UsageMedia)
-            .SetContentType(C.AudioContentTypeMusic)
-            .Build();
+            .SetUsage(C.UsageMedia)!
+            .SetContentType(C.AudioContentTypeMusic)!
+            .Build()!;
 
         _player = new ExoPlayerBuilder(context)
-            .SetMediaSourceFactory(new DefaultMediaSourceFactory(_cachedDataSourceFactory))
-            .SetAudioAttributes(audioAttrs, true)
-            .SetHandleAudioBecomingNoisy(true) // Auto-pause when Bluetooth/wired headphones disconnect
-            .SetWakeMode(C.WakeModeNetwork)
-            .Build();
+            .SetMediaSourceFactory(new DefaultMediaSourceFactory(_cachedDataSourceFactory))!
+            .SetAudioAttributes(audioAttrs, true)!
+            .SetHandleAudioBecomingNoisy(true)!
+            .SetWakeMode(C.WakeModeNetwork)!
+            .Build()!;
 
         _player.AddListener(this);
 
@@ -139,359 +154,828 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         var filter = new IntentFilter();
         filter.AddAction(Intent.ActionScreenOff);
         filter.AddAction(Intent.ActionScreenOn);
-        context.RegisterReceiver(_screenReceiver, filter);
 
-        ApplyBatteryTrackSelectionPolicy();
+        if (OperatingSystem.IsAndroidVersionAtLeast(33))
+            context.RegisterReceiver(_screenReceiver, filter, ReceiverFlags.NotExported);
+        else
+            context.RegisterReceiver(_screenReceiver, filter);
+
         RestoreSectionState(MediaSection.Navidrome, autoPlay: false);
+    }
+
+    /// <summary>
+    /// Binds Media3 MediaController to ExonMediaSessionService so Android automatically displays
+    /// the persistent MediaStyle notification (with Seekbar, Title, Cover Art, and Controls) in background.
+    /// </summary>
+    public void EnsureMediaSessionControllerConnected()
+    {
+        RunOnMainLooper(() =>
+        {
+            if (_mediaControllerFuture is not null)
+                return;
+
+            try
+            {
+                var comp = new ComponentName(_context, Java.Lang.Class.FromType(typeof(ExonMediaSessionService)));
+                var token = new SessionToken(_context, comp);
+                _mediaControllerFuture = new AndroidX.Media3.Session.MediaController.Builder(_context, token).BuildAsync();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("ExonPlayback", $"MediaController bind warning: {ex.Message}");
+            }
+        });
     }
 
     public (long PositionMs, long DurationMs, bool IsPlaying) GetLiveProgress()
     {
-        long dur = Math.Max(_player.Duration, (long)(_currentTrack?.Duration.TotalMilliseconds ?? 1));
+        if (Looper.MyLooper() != Looper.MainLooper)
+        {
+            long fallbackDur = (long)(_currentTrack?.Duration.TotalMilliseconds ?? 1);
+            return (0L, Math.Max(1L, fallbackDur), false);
+        }
+
+        long rawDur = _player.Duration;
+        long trackDur = (long)(_currentTrack?.Duration.TotalMilliseconds ?? 1);
+        long dur = rawDur > 0 ? rawDur : Math.Max(1L, trackDur);
         long pos = Math.Max(0L, _player.CurrentPosition);
-        return (pos, Math.Max(1L, dur), _player.IsPlaying);
+        return (Math.Min(pos, dur), dur, _player.IsPlaying);
     }
 
-    /// <summary>
-    /// Switches strictly between Navidrome, LocalStorage, and YouTube,
-    /// persisting the outgoing section's exact queue and millisecond position and restoring the target section.
-    /// </summary>
     public void SwitchSection(MediaSection targetSection)
     {
-        if (_activeSection == targetSection)
-            return;
+        RunOnMainLooper(() =>
+        {
+            if (_activeSection == targetSection)
+                return;
 
-        PersistCurrentSectionState();
-        _player.Pause();
-        RestoreSectionState(targetSection, autoPlay: false);
+            PersistCurrentSectionState();
+            _player.Pause();
+            RestoreSectionState(targetSection, autoPlay: false);
+        });
     }
 
     public void PlayFromList(
         MediaSection section,
         IReadOnlyList<TrackDescriptor> pool,
         int startIndex,
-        bool enableSmartOrder)
+        bool enableSmartOrder,
+        long? overrideStartPositionMs = null)
     {
         if (pool.Count == 0)
             return;
 
-        if (_activeSection != section)
-            PersistCurrentSectionState();
-
-        _activeSection = section;
-        _isSmartOrderEnabled = enableSmartOrder;
-        _pendingManualSelectionFlag = true;
-
-        startIndex = Math.Clamp(startIndex, 0, pool.Count - 1);
-        var anchor = pool[startIndex];
-
-        _activeQueue.Clear();
-        if (enableSmartOrder)
+        RunOnMainLooper(() =>
         {
-            var profiles = _db.GetProfilesForSection(section);
-            var affinities = _db.GetAllAffinities();
-            profiles.TryGetValue(anchor.Id, out var anchorProf);
-            _smartSelector.SeedFromAnchorTrack(anchor, anchorProf);
+            EnsureMediaSessionControllerConnected();
 
-            _activeQueue.Add(anchor);
-            var orderedNext = _smartSelector.SelectNextTracks(pool, profiles, affinities, anchor, count: Math.Min(35, pool.Count - 1));
-            _activeQueue.AddRange(orderedNext);
-        }
-        else
-        {
-            for (int i = startIndex; i < pool.Count; i++)
-                _activeQueue.Add(pool[i]);
-            for (int i = 0; i < startIndex; i++)
-                _activeQueue.Add(pool[i]);
-        }
-
-        long initialPosMs = 0L;
-        if (section == MediaSection.YouTube)
-        {
-            var ytRec = _db.GetYouTubeDownload(anchor.Id);
-            if (ytRec is not null)
+            // Persist outgoing YouTube position before switching!
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
             {
-                if (ytRec.LastPositionMs > 3_000 && ytRec.LastPositionMs < ytRec.DurationMs - 5_000)
-                    initialPosMs = ytRec.LastPositionMs;
-                _playbackSpeed = Math.Clamp(ytRec.PreferredSpeed, 0.5f, 2.5f);
+                long prevPos = Math.Max(0L, _player.CurrentPosition);
+                long prevDur = Math.Max(_player.Duration, (long)_currentTrack.Duration.TotalMilliseconds);
+                _db.UpdateYouTubeProgress(_currentTrack.Id, prevPos, prevDur, _playbackSpeed);
             }
-        }
-        else
-        {
-            _playbackSpeed = 1.0f;
-        }
 
-        StartMediaServiceIfNeeded();
-        LoadActiveQueueIntoExoPlayer(startIndex: 0, startPositionMs: initialPosMs, playWhenReady: true);
-        PersistCurrentSectionState();
+            if (_activeSection != section)
+                PersistCurrentSectionState();
+
+            var outgoingTrack = _activeSection == section ? _currentTrack : null;
+            bool wasSmartAndPlaying = _activeSection == section && _isSmartOrderEnabled && outgoingTrack is not null;
+
+            _activeSection = section;
+            _isSmartOrderEnabled = enableSmartOrder;
+            _pendingManualSelectionFlag = true;
+
+            int safeIndex = Math.Clamp(startIndex, 0, pool.Count - 1);
+            var anchor = pool[safeIndex];
+
+            _activeQueue.Clear();
+            if (enableSmartOrder)
+            {
+                var profiles = _db.GetProfilesForSection(section);
+                var affinities = _db.GetAllAffinities();
+                profiles.TryGetValue(anchor.Id, out var anchorProf);
+
+                if (wasSmartAndPlaying && outgoingTrack is not null && outgoingTrack.Id != anchor.Id)
+                {
+                    profiles.TryGetValue(outgoingTrack.Id, out var prevProf);
+                    // Previous track is completed cleanly; newly chosen track gets dominant anchor priority
+                    int newPlays = _db.RecordListenOutcome(outgoingTrack, ListenEventType.CompletedPlay, 1.0f);
+                    UpdateQueueTrackPlayCount(outgoingTrack.Id, newPlays);
+                    _smartSelector.SeedFromManualPick(anchor, anchorProf, outgoingTrack, prevProf);
+                }
+                else
+                {
+                    _smartSelector.SeedFromAnchorTrack(anchor, anchorProf);
+                }
+
+                _activeQueue.Add(anchor);
+                var orderedNext = _smartSelector.SelectNextTracks(
+                    pool,
+                    profiles,
+                    affinities,
+                    anchor,
+                    count: Math.Min(35, Math.Max(0, pool.Count - 1)));
+                _activeQueue.AddRange(orderedNext);
+            }
+            else
+            {
+                for (int i = safeIndex; i < pool.Count; i++)
+                    _activeQueue.Add(pool[i]);
+                for (int i = 0; i < safeIndex; i++)
+                    _activeQueue.Add(pool[i]);
+            }
+
+            long initialPosMs = overrideStartPositionMs ?? 0L;
+            if (section == MediaSection.YouTube)
+            {
+                var ytRec = _db.GetYouTubeDownload(anchor.Id);
+                if (ytRec is not null)
+                {
+                    if (!overrideStartPositionMs.HasValue && ytRec.LastPositionMs > 3_000 && ytRec.LastPositionMs < ytRec.DurationMs - 5_000)
+                        initialPosMs = ytRec.LastPositionMs;
+                    _playbackSpeed = Math.Clamp(ytRec.PreferredSpeed, 0.5f, 2.5f);
+                }
+                if (overrideStartPositionMs is > 0)
+                {
+                    _db.UpdateYouTubeProgress(anchor.Id, initialPosMs, (long)anchor.Duration.TotalMilliseconds, _playbackSpeed);
+                }
+            }
+            else
+            {
+                _playbackSpeed = 1.0f;
+            }
+
+            LoadActiveQueueIntoExoPlayer(startIndex: 0, startPositionMs: initialPosMs, playWhenReady: true);
+            PersistCurrentSectionState();
+        });
+    }
+
+    public int GetCurrentQueueIndex()
+    {
+        if (_activeQueue.Count == 0) return -1;
+        int idx = _currentTrack is not null ? _activeQueue.FindIndex(t => t.Id == _currentTrack.Id) : -1;
+        if (idx >= 0) return idx;
+        if (Looper.MyLooper() == Looper.MainLooper)
+            return Math.Clamp(_player.CurrentMediaItemIndex, 0, _activeQueue.Count - 1);
+        return 0;
+    }
+
+    public void JumpToQueueIndex(int index)
+    {
+        RunOnMainLooper(() =>
+        {
+            if (index < 0 || index >= _activeQueue.Count)
+                return;
+
+            var target = _activeQueue[index];
+            var outgoing = _currentTrack;
+
+            if (_activeSection == MediaSection.YouTube && outgoing is not null)
+            {
+                long outPos = Math.Max(0L, _player.CurrentPosition);
+                long outDur = Math.Max(_player.Duration, (long)outgoing.Duration.TotalMilliseconds);
+                _db.UpdateYouTubeProgress(outgoing.Id, outPos, outDur, _playbackSpeed);
+            }
+
+            if (_isSmartOrderEnabled && outgoing is not null && outgoing.Id != target.Id)
+            {
+                var profiles = _db.GetProfilesForSection(_activeSection);
+                profiles.TryGetValue(outgoing.Id, out var prevProf);
+                profiles.TryGetValue(target.Id, out var targetProf);
+                int newPlays = _db.RecordListenOutcome(outgoing, ListenEventType.CompletedPlay, 1.0f);
+                UpdateQueueTrackPlayCount(outgoing.Id, newPlays);
+                _smartSelector.SeedFromManualPick(target, targetProf, outgoing, prevProf);
+            }
+
+            long resumePosMs = 0L;
+            if (_activeSection == MediaSection.YouTube)
+            {
+                var ytRec = _db.GetYouTubeDownload(target.Id);
+                if (ytRec is not null)
+                {
+                    if (ytRec.LastPositionMs > 3_000 && ytRec.LastPositionMs < ytRec.DurationMs - 5_000)
+                        resumePosMs = ytRec.LastPositionMs;
+                    _playbackSpeed = Math.Clamp(ytRec.PreferredSpeed, 0.5f, 2.5f);
+                    _player.PlaybackParameters = new PlaybackParameters(_playbackSpeed, 1.0f);
+                }
+            }
+
+            _pendingManualSelectionFlag = true;
+            _currentTrack = target;
+            _player.SeekTo(index, resumePosMs);
+            _player.PlayWhenReady = true;
+            if (_player.PlaybackState == Media3PlayerStateIdle)
+                _player.Prepare();
+            _player.Play();
+
+            if (_isSmartOrderEnabled)
+            {
+                RerankUpcomingSmartItems();
+            }
+
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
+        });
+    }
+
+    public void AddToQueue(TrackDescriptor track, bool playNext = false)
+    {
+        RunOnMainLooper(() =>
+        {
+            if (track.Section != _activeSection)
+                return;
+
+            if (_activeQueue.Count == 0)
+            {
+                PlayFromList(_activeSection, new[] { track }, 0, enableSmartOrder: _isSmartOrderEnabled);
+                return;
+            }
+
+            int insertIdx = playNext
+                ? Math.Clamp(GetCurrentQueueIndex() + 1, 0, _activeQueue.Count)
+                : _activeQueue.Count;
+
+            _activeQueue.Insert(insertIdx, track);
+            _player.AddMediaSource(insertIdx, BuildMediaSource(track));
+            _smartSelector.RecordCustomInfluence(
+                playNext ? "+ Следующим" : "+ В очередь",
+                track.Title,
+                track.Artist,
+                playNext ? "Вставлен сразу после текущего" : "Добавлен в конец очереди");
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
+        });
+    }
+
+    public void RemoveFromQueue(int index)
+    {
+        RunOnMainLooper(() =>
+        {
+            if (index < 0 || index >= _activeQueue.Count)
+                return;
+
+            var removed = _activeQueue[index];
+            int curIdx = GetCurrentQueueIndex();
+            bool removingCurrent = index == curIdx;
+
+            _activeQueue.RemoveAt(index);
+            if (index < _player.MediaItemCount)
+                _player.RemoveMediaItem(index);
+
+            if (_activeQueue.Count == 0)
+            {
+                _currentTrack = null;
+                _player.Stop();
+                CurrentTrackChanged?.Invoke(null, null);
+            }
+            else if (removingCurrent)
+            {
+                int nextIdx = Math.Clamp(_player.CurrentMediaItemIndex, 0, _activeQueue.Count - 1);
+                _currentTrack = _activeQueue[nextIdx];
+                _ = LoadTrackExtrasSafeAsync(_currentTrack, nextIdx);
+            }
+
+            _smartSelector.RecordCustomInfluence("− Из очереди", removed.Title, removed.Artist, "Удалён из очереди вручную");
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
+        });
+    }
+
+    public void RemoveTrackByIdFromQueue(string trackId)
+    {
+        RunOnMainLooper(() =>
+        {
+            for (int i = _activeQueue.Count - 1; i >= 0; i--)
+            {
+                if (_activeQueue[i].Id == trackId)
+                    RemoveFromQueue(i);
+            }
+        });
+    }
+
+    public void FlushPersistState()
+    {
+        RunOnMainLooper(PersistCurrentSectionState);
+    }
+
+    /// <summary>
+    /// Handles newly completed YouTube downloads:
+    /// - If nothing is currently playing (or handoff from browser is active), starts playing immediately at saved/handoff position.
+    /// - If a downloaded YouTube track is ALREADY playing, does NOT interrupt playback and appends to queue instead.
+    /// </summary>
+    public bool PlayOrAppendDownloadedYouTubeTrack(TrackDescriptor track, long? handoffStartMs = null)
+    {
+        bool startedPlayback = false;
+        RunOnMainLooper(() =>
+        {
+            bool isCurrentlyPlaying = _player.IsPlaying;
+            bool isPlayingYouTube = isCurrentlyPlaying && _activeSection == MediaSection.YouTube;
+
+            if (isPlayingYouTube && !handoffStartMs.HasValue)
+            {
+                if (!_activeQueue.Any(t => t.Id == track.Id))
+                    AddToQueue(track, playNext: false);
+                return;
+            }
+
+            if (!isCurrentlyPlaying || handoffStartMs.HasValue)
+            {
+                var ytList = _db.GetTracks(MediaSection.YouTube);
+                int idx = ytList.FindIndex(t => t.Id == track.Id);
+                if (idx < 0)
+                {
+                    ytList.Insert(0, track);
+                    idx = 0;
+                }
+                PlayFromList(MediaSection.YouTube, ytList, idx, enableSmartOrder: false, overrideStartPositionMs: handoffStartMs);
+                startedPlayback = true;
+            }
+        });
+        return startedPlayback;
+    }
+
+    public void RefreshTrackInActiveQueue(TrackDescriptor updatedTrack)
+    {
+        RunOnMainLooper(() =>
+        {
+            for (int i = 0; i < _activeQueue.Count; i++)
+            {
+                if (_activeQueue[i].Id == updatedTrack.Id)
+                    _activeQueue[i] = updatedTrack;
+            }
+            if (_currentTrack?.Id == updatedTrack.Id)
+                _currentTrack = updatedTrack;
+            StateChanged?.Invoke();
+        });
     }
 
     public void ToggleSmartOrder()
     {
-        _isSmartOrderEnabled = !_isSmartOrderEnabled;
-        if (_isSmartOrderEnabled && _currentTrack is not null)
+        RunOnMainLooper(() =>
         {
-            ReplenishSmartQueueTail();
-        }
-        PersistCurrentSectionState();
-        StateChanged?.Invoke();
+            _isSmartOrderEnabled = !_isSmartOrderEnabled;
+            if (_isSmartOrderEnabled && _currentTrack is not null)
+            {
+                ReplenishSmartQueueTail();
+            }
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
+        });
+    }
+
+    public void CycleRepeatMode()
+    {
+        RunOnMainLooper(() =>
+        {
+            _repeatMode = _repeatMode switch
+            {
+                RepeatMode.Off => RepeatMode.All,
+                RepeatMode.All => RepeatMode.One,
+                _ => RepeatMode.Off
+            };
+
+            _player.RepeatMode = _repeatMode switch
+            {
+                RepeatMode.All => 2, // androidx.media3.common.Player.REPEAT_MODE_ALL
+                RepeatMode.One => 1, // androidx.media3.common.Player.REPEAT_MODE_ONE
+                _ => 0               // androidx.media3.common.Player.REPEAT_MODE_OFF
+            };
+
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
+        });
+    }
+
+    public (TrackDescriptor? Previous, TrackDescriptor? Next) GetAdjacentQueueTracks()
+    {
+        if (_activeQueue.Count <= 1)
+            return (null, null);
+
+        int idx = _currentTrack is not null ? _activeQueue.FindIndex(t => t.Id == _currentTrack.Id) : -1;
+        if (idx < 0)
+            idx = Math.Clamp(_player.CurrentMediaItemIndex, 0, _activeQueue.Count - 1);
+
+        var prev = idx > 0 ? _activeQueue[idx - 1] : (_repeatMode == RepeatMode.All ? _activeQueue[^1] : null);
+        var next = idx + 1 < _activeQueue.Count ? _activeQueue[idx + 1] : (_repeatMode == RepeatMode.All ? _activeQueue[0] : null);
+        return (prev, next);
     }
 
     public void SetPlaybackSpeed(float speed)
     {
-        _playbackSpeed = Math.Clamp(speed, 0.5f, 2.5f);
-        _player.PlaybackParameters = new PlaybackParameters(_playbackSpeed, 1.0f);
-        ApplyBatteryTrackSelectionPolicy();
-
-        if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+        RunOnMainLooper(() =>
         {
-            _db.UpdateYouTubeProgress(_currentTrack.Id, _player.CurrentPosition, _player.Duration, _playbackSpeed);
-        }
+            _playbackSpeed = Math.Clamp(speed, 0.5f, 2.5f);
+            _player.PlaybackParameters = new PlaybackParameters(_playbackSpeed, 1.0f);
+            ApplyVideoRendererVisibilityOnly();
 
-        PersistCurrentSectionState();
-        StateChanged?.Invoke();
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+            {
+                _db.UpdateYouTubeProgress(_currentTrack.Id, _player.CurrentPosition, _player.Duration, _playbackSpeed);
+            }
+
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
+        });
     }
 
     public void TogglePlayPause()
     {
-        if (_player.IsPlaying)
+        RunOnMainLooper(() =>
         {
-            _player.Pause();
-            PersistCurrentSectionState();
-        }
-        else
-        {
-            StartMediaServiceIfNeeded();
-            if (_player.PlaybackState == Media3PlayerStateIdle && _activeQueue.Count > 0)
-                _player.Prepare();
-            _player.Play();
-        }
-        StateChanged?.Invoke();
+            EnsureMediaSessionControllerConnected();
+            if (_player.IsPlaying)
+            {
+                _player.Pause();
+                PersistCurrentSectionState();
+            }
+            else
+            {
+                if (_player.PlaybackState == Media3PlayerStateIdle && _activeQueue.Count > 0)
+                    _player.Prepare();
+                _player.Play();
+            }
+            StateChanged?.Invoke();
+        });
     }
 
     public void SeekTo(long positionMs)
     {
-        _player.SeekTo(Math.Max(0L, positionMs));
-        if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+        RunOnMainLooper(() =>
         {
-            _db.UpdateYouTubeProgress(_currentTrack.Id, positionMs, _player.Duration, _playbackSpeed);
-        }
+            long target = Math.Max(0L, positionMs);
+            _player.SeekTo(target);
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+            {
+                _db.UpdateYouTubeProgress(_currentTrack.Id, target, _player.Duration, _playbackSpeed);
+            }
+        });
     }
 
     public void SkipNext()
     {
-        _pendingManualSelectionFlag = false; // User pressed Next -> counts as EarlySkip if within < 20s!
-        if (_player.HasNextMediaItem)
+        RunOnMainLooper(() =>
         {
-            _player.SeekToNextMediaItem();
-        }
-        else if (_isSmartOrderEnabled)
-        {
-            ReplenishSmartQueueTail();
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+            {
+                _db.UpdateYouTubeProgress(_currentTrack.Id, Math.Max(0L, _player.CurrentPosition), _player.Duration, _playbackSpeed);
+            }
+
+            _pendingManualSelectionFlag = false;
             if (_player.HasNextMediaItem)
+            {
                 _player.SeekToNextMediaItem();
-        }
+            }
+            else if (_isSmartOrderEnabled)
+            {
+                ReplenishSmartQueueTail();
+                if (_player.HasNextMediaItem)
+                    _player.SeekToNextMediaItem();
+            }
+        });
     }
 
     public void SkipPrevious()
     {
-        if (_player.CurrentPosition > 4_000)
+        RunOnMainLooper(() =>
         {
-            _player.SeekTo(0);
-            return;
-        }
+            if (_player.CurrentPosition > 4_000)
+            {
+                _player.SeekTo(0);
+                if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+                    _db.UpdateYouTubeProgress(_currentTrack.Id, 0L, _player.Duration, _playbackSpeed);
+                return;
+            }
 
-        _pendingManualSelectionFlag = true;
-        if (_player.HasPreviousMediaItem)
-            _player.SeekToPreviousMediaItem();
-        else
-            _player.SeekTo(0);
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+            {
+                _db.UpdateYouTubeProgress(_currentTrack.Id, Math.Max(0L, _player.CurrentPosition), _player.Duration, _playbackSpeed);
+            }
+
+            _pendingManualSelectionFlag = true;
+            if (_player.HasPreviousMediaItem)
+                _player.SeekToPreviousMediaItem();
+            else
+                _player.SeekTo(0);
+        });
     }
 
-    public async System.Threading.Tasks.Task ToggleCurrentFavoriteAsync()
+    public Task ToggleCurrentFavoriteAsync()
     {
-        if (_currentTrack is null)
-            return;
-
-        await ToggleFavoriteForTrackAsync(_currentTrack);
+        var cur = _currentTrack;
+        return cur is null ? Task.CompletedTask : ToggleFavoriteForTrackAsync(cur);
     }
 
-    public async System.Threading.Tasks.Task ToggleFavoriteForTrackAsync(TrackDescriptor track)
+    public async Task ToggleFavoriteForTrackAsync(TrackDescriptor track)
     {
         bool nextFav = !track.IsFavorite;
-        if (track.Section == MediaSection.Navidrome)
+        try
         {
-            await _navidromeSync.ToggleFavoriteAsync(track);
+            if (track.Section == MediaSection.Navidrome)
+                await _navidromeSync.ToggleFavoriteAsync(track).ConfigureAwait(false);
+            else
+                _db.SetTrackFavorite(track.Id, nextFav);
         }
-        else
+        catch (Exception ex)
         {
-            _db.SetTrackFavorite(track.Id, nextFav);
-        }
-
-        for (int i = 0; i < _activeQueue.Count; i++)
-        {
-            if (_activeQueue[i].Id == track.Id)
-                _activeQueue[i] = _activeQueue[i] with { IsFavorite = nextFav };
+            Log.Warn("ExonPlayback", $"Favorite sync deferred: {ex.Message}");
         }
 
-        if (_currentTrack?.Id == track.Id)
+        RunOnMainLooper(() =>
         {
-            _currentTrack = _currentTrack with { IsFavorite = nextFav };
-            ExonMediaSessionService.NotifyFavoriteStateChanged(_currentTrack.IsFavorite);
-        }
+            for (int i = 0; i < _activeQueue.Count; i++)
+            {
+                if (_activeQueue[i].Id == track.Id)
+                    _activeQueue[i] = _activeQueue[i] with { IsFavorite = nextFav };
+            }
 
-        StateChanged?.Invoke();
+            if (_currentTrack?.Id == track.Id)
+            {
+                _currentTrack = _currentTrack with { IsFavorite = nextFav };
+            }
+
+            StateChanged?.Invoke();
+        });
     }
 
     /// <summary>
-    /// Called by MainActivity on Start/Stop/PiP transitions.
-    /// Disables C.TrackTypeVideo immediately when video is not visible so 0% battery is spent decoding hidden video frames.
+    /// Disables C.TrackTypeVideo when minimized or screen-off ONLY when playing a YouTube video.
+    /// Never reconfigures audio sink on lock/unlock during music playback!
     /// </summary>
     public void SetVideoSurfaceVisible(bool isVisibleOrInPip)
     {
-        if (_isVideoSurfaceVisible == isVisibleOrInPip)
-            return;
+        RunOnMainLooper(() =>
+        {
+            if (_isVideoSurfaceVisible == isVisibleOrInPip)
+                return;
 
-        _isVideoSurfaceVisible = isVisibleOrInPip;
-        ApplyBatteryTrackSelectionPolicy();
+            _isVideoSurfaceVisible = isVisibleOrInPip;
+            ApplyVideoRendererVisibilityOnly();
+        });
     }
 
     private void OnScreenPowerChanged(bool isScreenOn)
     {
-        _isScreenOn = isScreenOn;
-        ApplyBatteryTrackSelectionPolicy();
-        if (!isScreenOn)
-            PersistCurrentSectionState();
+        RunOnMainLooper(() =>
+        {
+            _isScreenOn = isScreenOn;
+            ApplyVideoRendererVisibilityOnly();
+            if (!isScreenOn)
+                PersistCurrentSectionState();
+        });
     }
 
-    private void ApplyBatteryTrackSelectionPolicy()
+    private void ApplyVideoRendererVisibilityOnly()
     {
-        bool shouldDecodeVideo = _activeSection == MediaSection.YouTube
-            && _currentTrack is { HasLocalVideo: true }
-            && _isVideoSurfaceVisible
-            && _isScreenOn;
+        if (_activeSection != MediaSection.YouTube || _currentTrack is not { HasLocalVideo: true })
+            return;
 
-        bool canUseHardwareAudioOffload = Math.Abs(_playbackSpeed - 1.0f) < 0.01f && !shouldDecodeVideo;
+        bool shouldDecodeVideo = _isVideoSurfaceVisible && _isScreenOn;
+        try
+        {
+            var nextParams = _player.TrackSelectionParameters!
+                .BuildUpon()!
+                .SetTrackTypeDisabled(C.TrackTypeVideo, !shouldDecodeVideo)!
+                .Build()!;
+            _player.TrackSelectionParameters = nextParams;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("ExonPlayback", $"Video track toggle warning: {ex.Message}");
+        }
+    }
 
-        var offloadPrefs = new TrackSelectionParameters.AudioOffloadPreferences.Builder()
-            .SetAudioOffloadMode(canUseHardwareAudioOffload
-                ? TrackSelectionParameters.AudioOffloadPreferences.AudioOffloadModeEnabled
-                : TrackSelectionParameters.AudioOffloadPreferences.AudioOffloadModeDisabled)
-            .SetIsGaplessSupportRequired(true)
-            .SetIsSpeedChangeSupportRequired(false)
-            .Build();
+    private void ApplyInitialAudioOffloadMode()
+    {
+        bool enableOffload = !_disableAudioOffloadFallback
+            && _activeSection != MediaSection.YouTube
+            && Math.Abs(_playbackSpeed - 1.0f) < 0.01f;
 
-        var updatedParams = _player.TrackSelectionParameters
-            .BuildUpon()
-            .SetTrackTypeDisabled(C.TrackTypeVideo, !shouldDecodeVideo)
-            .SetAudioOffloadPreferences(offloadPrefs)
-            .Build();
+        try
+        {
+            var offloadPrefs = new TrackSelectionParameters.AudioOffloadPreferences.Builder()
+                .SetAudioOffloadMode(enableOffload
+                    ? TrackSelectionParameters.AudioOffloadPreferences.AudioOffloadModeEnabled
+                    : TrackSelectionParameters.AudioOffloadPreferences.AudioOffloadModeDisabled)!
+                .SetIsGaplessSupportRequired(false)! // Avoid OEM HAL crashes on strict gapless offload hardware checks
+                .SetIsSpeedChangeSupportRequired(false)!
+                .Build()!;
 
-        _player.TrackSelectionParameters = updatedParams;
+            bool disableVideo = _activeSection != MediaSection.YouTube
+                || _currentTrack is not { HasLocalVideo: true }
+                || !_isVideoSurfaceVisible
+                || !_isScreenOn;
+
+            _player.TrackSelectionParameters = _player.TrackSelectionParameters!
+                .BuildUpon()!
+                .SetTrackTypeDisabled(C.TrackTypeVideo, disableVideo)!
+                .SetAudioOffloadPreferences(offloadPrefs)!
+                .Build()!;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("ExonPlayback", $"Audio offload config fallback: {ex.Message}");
+        }
+    }
+
+    public void OnPlayerError(PlaybackException? error)
+    {
+        if (error is null)
+            return;
+
+        ExonLog.Error("Playback", $"ExoPlayer playback error ({error.ErrorCode}): {error.Message}", error);
+
+        // Automatic self-healing recovery if OEM hardware AudioOffload rejected a FLAC/Hi-Res stream
+        if (!_disableAudioOffloadFallback)
+        {
+            _disableAudioOffloadFallback = true;
+            long resumePos = Math.Max(0L, _player.CurrentPosition);
+            ApplyInitialAudioOffloadMode();
+            _player.SeekTo(_player.CurrentMediaItemIndex, resumePos);
+            _player.Prepare();
+            _player.Play();
+            return;
+        }
+
+        PlaybackErrorOccurred?.Invoke($"Ошибка воспроизведения: {error.Message}");
+        if (_player.HasNextMediaItem)
+        {
+            _player.SeekToNextMediaItem();
+            _player.Prepare();
+            _player.Play();
+        }
     }
 
     public void OnMediaItemTransition(MediaItem? mediaItem, int reason)
     {
-        long nowRealtime = SystemClock.ElapsedRealtime();
-        long listenedMs = _trackStartedRealtimeMs > 0 ? Math.Max(0L, nowRealtime - _trackStartedRealtimeMs) : 0L;
-
-        // Evaluate listen vs early-skip on the outgoing track
-        if (_currentTrack is not null && listenedMs > 500)
+        try
         {
-            var prevProfile = _db.GetTrackProfile(_currentTrack.Id);
-            bool wasNaturalCompletion = reason == Media3TransitionReasonAuto;
-            TimeSpan effectiveListened = wasNaturalCompletion
-                ? _currentTrack.Duration
-                : TimeSpan.FromMilliseconds(listenedMs);
+            long nowRealtime = SystemClock.ElapsedRealtime();
+            long listenedMs = _trackStartedRealtimeMs > 0 ? Math.Max(0L, nowRealtime - _trackStartedRealtimeMs) : 0L;
 
-            var eventType = _smartSelector.RecordTransition(
-                _currentTrack,
-                prevProfile,
-                effectiveListened,
-                isManualUserSelectionOfSpecificTrack: _pendingManualSelectionFlag);
-
-            float ratio = _currentTrack.Duration.TotalMilliseconds > 0
-                ? (float)(effectiveListened.TotalMilliseconds / _currentTrack.Duration.TotalMilliseconds)
-                : 1f;
-
-            int newPlayCount = _db.RecordListenOutcome(_currentTrack, eventType, ratio);
-            UpdateQueueTrackPlayCount(_currentTrack.Id, newPlayCount);
-
-            if (eventType == ListenEventType.CompletedPlay && _currentTrack.Section == MediaSection.Navidrome)
+            if (_currentTrack is not null && listenedMs > 500)
             {
-                string subId = _currentTrack.ExternalId;
-                _ = System.Threading.Tasks.Task.Run(async () =>
+                var prevTrack = _currentTrack;
+                var prevProfile = _db.GetTrackProfile(prevTrack.Id);
+                bool wasNaturalCompletion = reason == Media3TransitionReasonAuto;
+                TimeSpan effectiveListened = wasNaturalCompletion
+                    ? prevTrack.Duration
+                    : TimeSpan.FromMilliseconds(listenedMs);
+
+                var eventType = _smartSelector.RecordTransition(
+                    prevTrack,
+                    prevProfile,
+                    effectiveListened,
+                    isManualUserSelectionOfSpecificTrack: _pendingManualSelectionFlag);
+
+                float ratio = prevTrack.Duration.TotalMilliseconds > 0
+                    ? (float)(effectiveListened.TotalMilliseconds / prevTrack.Duration.TotalMilliseconds)
+                    : 1f;
+
+                int newPlayCount = _db.RecordListenOutcome(prevTrack, eventType, ratio);
+                UpdateQueueTrackPlayCount(prevTrack.Id, newPlayCount);
+
+                if (prevTrack.Section == MediaSection.YouTube && wasNaturalCompletion)
                 {
-                    try
+                    long fullDurMs = Math.Max((long)prevTrack.Duration.TotalMilliseconds, 1L);
+                    _db.UpdateYouTubeProgress(prevTrack.Id, fullDurMs, fullDurMs, _playbackSpeed);
+                }
+
+                if (eventType == ListenEventType.CompletedPlay && prevTrack.Section == MediaSection.Navidrome)
+                {
+                    string subId = prevTrack.ExternalId;
+                    _ = Task.Run(async () =>
                     {
-                        await _subsonic.ScrobbleAsync(subId, DateTimeOffset.UtcNow, submission: true);
-                    }
-                    catch
-                    {
-                        _db.EnqueuePendingSyncAction(
-                            PendingActionType.ScrobblePlay,
-                            subId,
-                            DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
-                    }
-                });
+                        try
+                        {
+                            await _subsonic.ScrobbleAsync(subId, DateTimeOffset.UtcNow, submission: true).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            _db.EnqueuePendingSyncAction(
+                                PendingActionType.ScrobblePlay,
+                                subId,
+                                DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
+                        }
+                    });
+                }
+
+                if (eventType == ListenEventType.EarlySkip && _isSmartOrderEnabled)
+                {
+                    RerankUpcomingSmartItems();
+                }
             }
 
-            // If user early-skipped in Smart Order mode, immediately re-rank upcoming unplayed items!
-            if (eventType == ListenEventType.EarlySkip && _isSmartOrderEnabled)
+            _pendingManualSelectionFlag = false;
+            _trackStartedRealtimeMs = nowRealtime;
+
+            int idx = _player.CurrentMediaItemIndex;
+            _currentTrack = idx >= 0 && idx < _activeQueue.Count ? _activeQueue[idx] : null;
+
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
             {
-                RerankUpcomingSmartItems();
+                var ytRec = _db.GetYouTubeDownload(_currentTrack.Id);
+                if (ytRec is not null)
+                {
+                    if (ytRec.PreferredSpeed > 0.4f && Math.Abs(ytRec.PreferredSpeed - _playbackSpeed) > 0.01f)
+                    {
+                        _playbackSpeed = Math.Clamp(ytRec.PreferredSpeed, 0.5f, 2.5f);
+                        _player.PlaybackParameters = new PlaybackParameters(_playbackSpeed, 1.0f);
+                    }
+
+                    long durMs = ytRec.DurationMs > 0 ? ytRec.DurationMs : (long)_currentTrack.Duration.TotalMilliseconds;
+                    if (ytRec.LastPositionMs > 3_000 &&
+                        (durMs <= 0 || ytRec.LastPositionMs < durMs - 5_000) &&
+                        _player.CurrentPosition < 2_500)
+                    {
+                        _player.SeekTo(ytRec.LastPositionMs);
+                    }
+                }
             }
+
+            ApplyReplayGainForCurrentTrack();
+            ApplyVideoRendererVisibilityOnly();
+
+            if (_isSmartOrderEnabled && idx >= _activeQueue.Count - 3)
+            {
+                ReplenishSmartQueueTail();
+            }
+
+            _ = LoadTrackExtrasSafeAsync(_currentTrack, idx);
+            ScheduleYouTubeCheckpoint();
+            PersistCurrentSectionState();
+            StateChanged?.Invoke();
         }
-
-        _pendingManualSelectionFlag = false;
-        _trackStartedRealtimeMs = nowRealtime;
-
-        int idx = _player.CurrentMediaItemIndex;
-        _currentTrack = idx >= 0 && idx < _activeQueue.Count ? _activeQueue[idx] : null;
-
-        ApplyReplayGainForCurrentTrack();
-        ApplyBatteryTrackSelectionPolicy();
-        ExonMediaSessionService.NotifyFavoriteStateChanged(_currentTrack?.IsFavorite ?? false);
-
-        if (_isSmartOrderEnabled && idx >= _activeQueue.Count - 3)
+        catch (Exception ex)
         {
-            ReplenishSmartQueueTail();
+            Log.Error("ExonPlayback", $"Transition handler guarded error: {ex.Message}");
         }
-
-        NotifyCurrentTrackAndWaveformAsync(_currentTrack);
-        ScheduleYouTubeCheckpoint();
-        PersistCurrentSectionState();
-        StateChanged?.Invoke();
     }
 
     public void OnIsPlayingChanged(bool isPlaying)
     {
         if (!isPlaying)
-        {
             PersistCurrentSectionState();
-        }
+
         ScheduleYouTubeCheckpoint();
         StateChanged?.Invoke();
     }
 
-    private async void NotifyCurrentTrackAndWaveformAsync(TrackDescriptor? track)
+    private async Task LoadTrackExtrasSafeAsync(TrackDescriptor? track, int mediaIndex)
     {
-        if (track is null)
+        try
         {
-            CurrentTrackChanged?.Invoke(null, null);
-            return;
-        }
-
-        var profile = _db.GetTrackProfile(track.Id);
-        CurrentTrackChanged?.Invoke(track, profile);
-
-        if (profile is null && !string.IsNullOrWhiteSpace(track.LocalFilePath))
-        {
-            var extracted = await _waveformExtractor.GetOrExtractAsync(track, CancellationToken.None);
-            if (extracted is not null && _currentTrack?.Id == track.Id)
+            if (track is null)
             {
-                _mainHandler.Post(() => CurrentTrackChanged?.Invoke(_currentTrack, extracted));
+                RunOnMainLooper(() => CurrentTrackChanged?.Invoke(null, null));
+                return;
             }
+
+            var profile = _db.GetTrackProfile(track.Id);
+            RunOnMainLooper(() => CurrentTrackChanged?.Invoke(track, profile));
+
+            // 1. Fetch & inject cover art bytes into active MediaItem so Android System Notification shows album cover!
+            byte[]? artBytes = await _coverArtLoader.GetOrFetchRawBytesAsync(track, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (artBytes is { Length: > 64 })
+            {
+                RunOnMainLooper(() =>
+                {
+                    try
+                    {
+                        if (_currentTrack?.Id == track.Id &&
+                            mediaIndex >= 0 &&
+                            mediaIndex < _player.MediaItemCount)
+                        {
+                            var curItem = _player.GetMediaItemAt(mediaIndex);
+                            var enrichedMeta = BuildMediaMetadata(track, artBytes);
+                            var updatedItem = curItem.BuildUpon()!.SetMediaMetadata(enrichedMeta)!.Build()!;
+                            _player.ReplaceMediaItem(mediaIndex, updatedItem);
+                        }
+                    }
+                    catch { }
+                });
+            }
+
+            // 2. Lazy hardware waveform extraction for local/YouTube tracks
+            if (profile is null && !string.IsNullOrWhiteSpace(track.LocalFilePath))
+            {
+                var extracted = await _waveformExtractor.GetOrExtractAsync(track, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (extracted is not null)
+                {
+                    RunOnMainLooper(() =>
+                    {
+                        if (_currentTrack?.Id == track.Id)
+                            CurrentTrackChanged?.Invoke(_currentTrack, extracted);
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("ExonPlayback", $"LoadTrackExtrasSafe warning: {ex.Message}");
         }
     }
 
@@ -558,7 +1042,6 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         if (freshTail.Count == 0)
             return;
 
-        // Trim old upcoming tail and replace seamlessly without interrupting current track!
         int removeFrom = curIdx + 1;
         if (removeFrom < _activeQueue.Count)
         {
@@ -596,27 +1079,36 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         _currentTrack = _activeQueue[startIndex];
         _trackStartedRealtimeMs = SystemClock.ElapsedRealtime();
 
+        ApplyInitialAudioOffloadMode();
+        _player.RepeatMode = _repeatMode switch
+        {
+            RepeatMode.All => 2, // androidx.media3.common.Player.REPEAT_MODE_ALL
+            RepeatMode.One => 1, // androidx.media3.common.Player.REPEAT_MODE_ONE
+            _ => 0               // androidx.media3.common.Player.REPEAT_MODE_OFF
+        };
         _player.PlaybackParameters = new PlaybackParameters(_playbackSpeed, 1.0f);
         _player.SetMediaSources(sources, startIndex, Math.Max(0L, startPositionMs));
         ApplyReplayGainForCurrentTrack();
-        ApplyBatteryTrackSelectionPolicy();
         _player.PlayWhenReady = playWhenReady;
         _player.Prepare();
 
-        ExonMediaSessionService.NotifyFavoriteStateChanged(_currentTrack.IsFavorite);
-        NotifyCurrentTrackAndWaveformAsync(_currentTrack);
+        _ = LoadTrackExtrasSafeAsync(_currentTrack, startIndex);
         ScheduleYouTubeCheckpoint();
         StateChanged?.Invoke();
     }
 
-    private IMediaSource BuildMediaSource(TrackDescriptor track)
+    private MediaMetadata BuildMediaMetadata(TrackDescriptor track, byte[]? artworkBytes = null)
     {
-        var metadataBuilder = new MediaMetadata.Builder()
-            .SetTitle(track.Title)
-            .SetArtist(track.Artist)
-            .SetAlbumTitle(track.Album ?? track.Section.ToString());
+        var builder = new MediaMetadata.Builder()
+            .SetTitle(track.Title)!
+            .SetArtist(track.Artist)!
+            .SetAlbumTitle(track.Album ?? track.Section.ToString())!;
 
-        if (!string.IsNullOrWhiteSpace(track.CoverArtIdOrUrl))
+        if (artworkBytes is { Length: > 64 })
+        {
+            builder.SetArtworkData(artworkBytes, Java.Lang.Integer.ValueOf(MediaMetadata.PictureTypeFrontCover));
+        }
+        else if (!string.IsNullOrWhiteSpace(track.CoverArtIdOrUrl))
         {
             global::Android.Net.Uri? artUri = null;
             if (track.CoverArtIdOrUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
@@ -625,13 +1117,19 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 artUri = global::Android.Net.Uri.Parse(_subsonic.BuildCoverArtUri(track.CoverArtIdOrUrl).ToString());
 
             if (artUri is not null)
-                metadataBuilder.SetArtworkUri(artUri);
+                builder.SetArtworkUri(artUri);
         }
 
-        var metadata = metadataBuilder.Build();
+        return builder.Build()!;
+    }
 
-        // 1. YouTube split video + audio local files -> MergingMediaSource (0% FFmpeg battery cost!)
+    private IMediaSource BuildMediaSource(TrackDescriptor track)
+    {
+        var metadata = BuildMediaMetadata(track);
+
+        // 1. YouTube split video + audio local files -> MergingMediaSource
         if (track.Section == MediaSection.YouTube &&
+            track.LocalVideoFilePath != track.LocalFilePath &&
             !string.IsNullOrWhiteSpace(track.LocalVideoFilePath) &&
             File.Exists(track.LocalVideoFilePath) &&
             !string.IsNullOrWhiteSpace(track.LocalFilePath) &&
@@ -639,65 +1137,69 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         {
             var localFactory = new ProgressiveMediaSource.Factory(_localDataSourceFactory);
             var videoItem = new MediaItem.Builder()
-                .SetMediaId(track.Id)
-                .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalVideoFilePath)))
-                .SetMediaMetadata(metadata)
-                .Build();
+                .SetMediaId(track.Id)!
+                .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalVideoFilePath)))!
+                .SetMediaMetadata(metadata)!
+                .Build()!;
             var audioItem = new MediaItem.Builder()
-                .SetMediaId($"{track.Id}:audio")
-                .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalFilePath)))
-                .Build();
+                .SetMediaId($"{track.Id}:audio")!
+                .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalFilePath)))!
+                .Build()!;
 
             return new MergingMediaSource(
                 localFactory.CreateMediaSource(videoItem),
                 localFactory.CreateMediaSource(audioItem));
         }
 
-        // 2. Local or offline-downloaded file -> direct local ProgressiveMediaSource (zero network radio wakeup!)
+        // 2. Local or offline-downloaded file
         if (!string.IsNullOrWhiteSpace(track.LocalFilePath) && File.Exists(track.LocalFilePath))
         {
             var localItem = new MediaItem.Builder()
-                .SetMediaId(track.Id)
-                .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalFilePath)))
-                .SetMediaMetadata(metadata)
-                .Build();
+                .SetMediaId(track.Id)!
+                .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalFilePath)))!
+                .SetMediaMetadata(metadata)!
+                .Build()!;
             return new ProgressiveMediaSource.Factory(_localDataSourceFactory).CreateMediaSource(localItem);
         }
 
-        // 3. Navidrome lossless Direct Play stream -> Burst Read-Ahead CacheDataSource
+        // 3. Navidrome lossless Direct Play stream
         Uri streamUri = _subsonic.BuildStreamUri(track.ExternalId, maxBitRateKbps: 0, format: "raw");
         var netItem = new MediaItem.Builder()
-            .SetMediaId(track.Id)
-            .SetUri(global::Android.Net.Uri.Parse(streamUri.ToString()))
-            .SetCustomCacheKey(track.Id) // Stable cache key independent of random Subsonic salt!
-            .SetMediaMetadata(metadata)
-            .Build();
+            .SetMediaId(track.Id)!
+            .SetUri(global::Android.Net.Uri.Parse(streamUri.ToString()))!
+            .SetCustomCacheKey(track.Id)!
+            .SetMediaMetadata(metadata)!
+            .Build()!;
 
         return new ProgressiveMediaSource.Factory(_cachedDataSourceFactory).CreateMediaSource(netItem);
     }
 
     private void PersistCurrentSectionState()
     {
-        int curIdx = _player.CurrentMediaItemIndex;
-        long posMs = Math.Max(0L, _player.CurrentPosition);
-
-        if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+        try
         {
-            _db.UpdateYouTubeProgress(_currentTrack.Id, posMs, _player.Duration, _playbackSpeed);
+            int curIdx = _player.CurrentMediaItemIndex;
+            long posMs = Math.Max(0L, _player.CurrentPosition);
+
+            if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
+            {
+                _db.UpdateYouTubeProgress(_currentTrack.Id, posMs, _player.Duration, _playbackSpeed);
+            }
+
+            var state = new SectionPlaybackState(
+                Section: _activeSection,
+                QueueTrackIds: _activeQueue.Select(t => t.Id).ToList(),
+                CurrentIndex: curIdx,
+                CurrentTrackId: _currentTrack?.Id,
+                PositionMs: posMs,
+                PlaybackSpeed: _playbackSpeed,
+                IsSmartOrderEnabled: _isSmartOrderEnabled,
+                RepeatMode: _repeatMode,
+                UpdatedAtUnix: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+
+            _db.SaveSectionPlaybackState(state);
         }
-
-        var state = new SectionPlaybackState(
-            Section: _activeSection,
-            QueueTrackIds: _activeQueue.Select(t => t.Id).ToList(),
-            CurrentIndex: curIdx,
-            CurrentTrackId: _currentTrack?.Id,
-            PositionMs: posMs,
-            PlaybackSpeed: _playbackSpeed,
-            IsSmartOrderEnabled: _isSmartOrderEnabled,
-            RepeatMode: _repeatMode,
-            UpdatedAtUnix: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-
-        _db.SaveSectionPlaybackState(state);
+        catch { }
     }
 
     private void RestoreSectionState(MediaSection section, bool autoPlay)
@@ -720,7 +1222,21 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         }
 
         int idx = _activeQueue.Count > 0 ? Math.Clamp(saved.CurrentIndex, 0, _activeQueue.Count - 1) : -1;
-        LoadActiveQueueIntoExoPlayer(idx >= 0 ? idx : 0, saved.PositionMs, playWhenReady: autoPlay);
+        long startPosMs = saved.PositionMs;
+        if (section == MediaSection.YouTube && idx >= 0)
+        {
+            var ytRec = _db.GetYouTubeDownload(_activeQueue[idx].Id);
+            if (ytRec is not null)
+            {
+                if (ytRec.PreferredSpeed > 0.4f && Math.Abs(_playbackSpeed - 1.0f) < 0.01f)
+                    _playbackSpeed = Math.Clamp(ytRec.PreferredSpeed, 0.5f, 2.5f);
+
+                long durMs = ytRec.DurationMs > 0 ? ytRec.DurationMs : (long)_activeQueue[idx].Duration.TotalMilliseconds;
+                if (ytRec.LastPositionMs > startPosMs && (durMs <= 0 || ytRec.LastPositionMs < durMs - 5_000))
+                    startPosMs = ytRec.LastPositionMs;
+            }
+        }
+        LoadActiveQueueIntoExoPlayer(idx >= 0 ? idx : 0, startPosMs, playWhenReady: autoPlay);
     }
 
     private void UpdateQueueTrackPlayCount(string trackId, int newPlayCount)
@@ -750,17 +1266,12 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         ScheduleYouTubeCheckpoint();
     }
 
-    private void StartMediaServiceIfNeeded()
+    private void RunOnMainLooper(Action action)
     {
-        try
-        {
-            var intent = new Intent(_context, typeof(ExonMediaSessionService));
-            _context.StartForegroundService(intent);
-        }
-        catch
-        {
-            // Ignore when started in restricted test context
-        }
+        if (Looper.MyLooper() == Looper.MainLooper)
+            action();
+        else
+            _mainHandler.Post(action);
     }
 
     private sealed class ScreenPowerReceiver : BroadcastReceiver

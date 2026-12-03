@@ -89,6 +89,28 @@ public sealed class CompanionRepository
         return r.Read() ? (r.GetInt64(0), r.GetInt64(1)) : (0L, 0L);
     }
 
+    public string? DeleteProfile(string subsonicId)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            string? fp = null;
+            using (var sel = conn.CreateCommand())
+            {
+                sel.CommandText = "SELECT match_fingerprint FROM track_profiles WHERE subsonic_id = $id;";
+                sel.Parameters.AddWithValue("$id", subsonicId);
+                fp = sel.ExecuteScalar() as string;
+            }
+            using (var del = conn.CreateCommand())
+            {
+                del.CommandText = "DELETE FROM track_profiles WHERE subsonic_id = $id; DELETE FROM user_track_affinity WHERE subsonic_id = $id;";
+                del.Parameters.AddWithValue("$id", subsonicId);
+                del.ExecuteNonQuery();
+            }
+            return fp;
+        }
+    }
+
     public ProfileBatchUpsertResponse UpsertProfiles(IReadOnlyList<ProfileUpsertItemDto> items)
     {
         if (items.Count == 0)

@@ -102,4 +102,21 @@ public sealed class ProfileAndReplayGainTests
         Assert.True(bars[10] < 110, $"Expected quiet intro bar < 110, got {bars[10]}");
         Assert.True(bars[80] > 235, $"Expected loud chorus bar > 235, got {bars[80]}");
     }
+
+    [Fact]
+    public void WaveformQuantizer_SeparatesModernCompressedVerseFromChorus()
+    {
+        // Simulates a modern loudness-mastered track where verse is only -6 dB (0.32) vs chorus (0.64)
+        var rms = new float[320];
+        for (int i = 0; i < 40; i++) rms[i] = 0.15f;    // Intro
+        for (int i = 40; i < 120; i++) rms[i] = 0.32f;  // Verse (-6 dB)
+        for (int i = 120; i < 200; i++) rms[i] = 0.64f; // Chorus (0 dB)
+        for (int i = 200; i < 260; i++) rms[i] = 0.28f; // Breakdown
+        for (int i = 260; i < 320; i++) rms[i] = 0.65f; // Final drop
+
+        byte[] bars = WaveformQuantizer.QuantizeRmsBuckets(rms);
+        Assert.True(bars[40] < 130, $"Expected -6 dB verse bar < 130 for clear cycle contrast, got {bars[40]}");
+        Assert.True(bars[80] > 235, $"Expected chorus bar > 235, got {bars[80]}");
+        Assert.True(bars[80] - bars[40] > 110, $"Expected strong visual gap (>110) between chorus and verse, got {bars[80] - bars[40]}");
+    }
 }

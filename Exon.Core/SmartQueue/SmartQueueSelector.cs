@@ -5,10 +5,29 @@ using Exon.Core.Domain;
 
 namespace Exon.Core.SmartQueue;
 
+public sealed record SmartQueueTrackScore(
+    string TrackId,
+    float TotalScore,
+    float SessionSimilarity,
+    float AnchorSimilarity,
+    float TempoEnergyScore,
+    float AffinityScore,
+    float SkipPenalty,
+    float ArtistPenalty,
+    bool HasAcousticProfile);
+
+public sealed record SmartQueueInfluenceEvent(
+    DateTime LocalTime,
+    string Kind,
+    string TrackTitle,
+    string Artist,
+    string Detail);
+
 /// <summary>
 /// Real-time hardware SIMD adaptive smart queue selector.
 /// Tracks session taste drift from completed plays and repels candidate tracks away from early-skipped regions,
-/// while distinguishing intentional manual track picks from negative skips.
+/// treats manual track selections as high-priority anchors (completing the previous track cleanly),
+/// and exposes per-track score coefficients + session influence history for the Queue UI.
 /// </summary>
 public sealed class SmartQueueSelector
 {
@@ -16,18 +35,32 @@ public sealed class SmartQueueSelector
     private const int MaxNegativeSkips = 8;
     private const int RecentTrackHistoryLimit = 40;
     private const int RecentArtistCooldownLimit = 3;
+    private const int MaxInfluenceHistory = 18;
 
     private readonly float[] _sessionVector = new float[Dimensions];
     private readonly List<(float[] Vector, float Weight)> _negativeSkipVectors = new(MaxNegativeSkips);
     private readonly Queue<string> _recentTrackQueue = new(RecentTrackHistoryLimit);
     private readonly HashSet<string> _recentTrackSet = new(StringComparer.Ordinal);
     private readonly Queue<string> _recentArtists = new(RecentArtistCooldownLimit);
+    private readonly Dictionary<string, SmartQueueTrackScore> _lastScores = new(StringComparer.Ordinal);
+    private readonly List<SmartQueueInfluenceEvent> _influenceHistory = new(MaxInfluenceHistory);
 
     private bool _hasSessionVector;
+    private bool _manualBoostPending;
+    private string? _activeAnchorTitle;
 
     public bool HasActiveSessionVector => _hasSessionVector;
+    public int ActiveSkipRepulsionCount => _negativeSkipVectors.Count;
+    public string? ActiveAnchorTitle => _activeAnchorTitle;
+    public IReadOnlyDictionary<string, SmartQueueTrackScore> LastScores => _lastScores;
+    public IReadOnlyList<SmartQueueInfluenceEvent> InfluenceHistory => _influenceHistory;
 
     public ReadOnlySpan<float> SessionVector => _sessionVector;
+
+    public void RecordCustomInfluence(string kind, string trackTitle, string artist, string detail)
+    {
+        AddInfluence(kind, trackTitle, artist, detail);
+    }
 
     /// <summary>
     /// Classifies a track transition and updates the session vector accordingly.
@@ -60,10 +93,11 @@ public sealed class SmartQueueSelector
                 DecaySkipPenalties(0.85f);
             }
 
+            AddInfluence("✓ Дослушан", previousTrack.Title, previousTrack.Artist, "+28% к вектору сессии");
             return ListenEventType.CompletedPlay;
         }
 
-        // Manual user tap on a specific new song resets/nudges anchor without penalizing previous track as a skip
+        // Manual user tap on a specific new song treats previous track positively without skip penalty
         if (isManualUserSelectionOfSpecificTrack)
         {
             return ListenEventType.ManualSwitch;
@@ -85,6 +119,7 @@ public sealed class SmartQueueSelector
                 _negativeSkipVectors.Add((skipVec, 1.0f));
             }
 
+            AddInfluence("✕ Ранний пропуск", previousTrack.Title, previousTrack.Artist, "−0.55 отталкивание похожих");
             return ListenEventType.EarlySkip;
         }
 
@@ -97,6 +132,7 @@ public sealed class SmartQueueSelector
     public void SeedFromAnchorTrack(TrackDescriptor anchorTrack, TrackAudioProfile? anchorProfile)
     {
         RememberPlayedTrack(anchorTrack);
+        _activeAnchorTitle = anchorTrack.Title;
         if (anchorProfile is { HasEmbedding: true })
         {
             Span<float> vec = stackalloc float[Dimensions];
@@ -104,20 +140,69 @@ public sealed class SmartQueueSelector
             NormalizeInPlace(vec);
             BlendIntoSessionVector(vec, alpha: _hasSessionVector ? 0.55f : 1.0f);
         }
+
+        AddInfluence("✨ Старт волны", anchorTrack.Title, anchorTrack.Artist, "Базовый якорь 128D");
+    }
+
+    /// <summary>
+    /// Called when the user explicitly taps a specific track while Smart Queue is active:
+    /// 1) Finishes the outgoing track cleanly (gentle positive blend, zero skip penalty).
+    /// 2) Gives the newly picked track dominant anchor priority (+78% session blend & boosted immediate weight)
+    ///    so the upcoming queue immediately adapts to the newly selected sound.
+    /// </summary>
+    public void SeedFromManualPick(
+        TrackDescriptor pickedTrack,
+        TrackAudioProfile? pickedProfile,
+        TrackDescriptor? previousTrack,
+        TrackAudioProfile? previousProfile)
+    {
+        if (previousTrack is not null && previousTrack.Id != pickedTrack.Id)
+        {
+            RememberPlayedTrack(previousTrack);
+            if (previousProfile is { HasEmbedding: true })
+            {
+                Span<float> prevVec = stackalloc float[Dimensions];
+                previousProfile.UnpackEmbeddingToFloat(prevVec);
+                NormalizeInPlace(prevVec);
+                BlendIntoSessionVector(prevVec, alpha: _hasSessionVector ? 0.20f : 1.0f);
+            }
+
+            AddInfluence("✓ Завершён", previousTrack.Title, previousTrack.Artist, "Переход на выбранный трек");
+        }
+
+        RememberPlayedTrack(pickedTrack);
+        _activeAnchorTitle = pickedTrack.Title;
+        _manualBoostPending = true;
+        DecaySkipPenalties(0.70f);
+
+        if (pickedProfile is { HasEmbedding: true })
+        {
+            Span<float> vec = stackalloc float[Dimensions];
+            pickedProfile.UnpackEmbeddingToFloat(vec);
+            NormalizeInPlace(vec);
+            BlendIntoSessionVector(vec, alpha: _hasSessionVector ? 0.78f : 1.0f);
+        }
+
+        AddInfluence("★ Выбран вручную", pickedTrack.Title, pickedTrack.Artist, "+78% приоритет · перестройка очереди");
     }
 
     public void ResetSession()
     {
         Array.Clear(_sessionVector);
         _hasSessionVector = false;
+        _manualBoostPending = false;
+        _activeAnchorTitle = null;
         _negativeSkipVectors.Clear();
         _recentTrackQueue.Clear();
         _recentTrackSet.Clear();
         _recentArtists.Clear();
+        _lastScores.Clear();
+        _influenceHistory.Clear();
     }
 
     /// <summary>
-    /// Selects the top ordered next tracks from the candidate pool in under 1 ms for 10,000 tracks.
+    /// Selects the top ordered next tracks from the candidate pool in under 1 ms for 10,000 tracks,
+    /// recording detailed per-track score coefficients in <see cref="LastScores"/>.
     /// </summary>
     public List<TrackDescriptor> SelectNextTracks(
         IReadOnlyList<TrackDescriptor> candidates,
@@ -132,6 +217,9 @@ public sealed class SmartQueueSelector
 
         if (candidates.Count == 0 || count <= 0)
             return new List<TrackDescriptor>();
+
+        if (currentTrack is not null)
+            _activeAnchorTitle = currentTrack.Title;
 
         TrackAudioProfile? currentProfile = null;
         Span<float> currentVec = stackalloc float[Dimensions];
@@ -149,8 +237,13 @@ public sealed class SmartQueueSelector
                 BlendIntoSessionVector(currentVec, 1.0f);
         }
 
+        // After an explicit manual pick, give extra immediate weight to the newly chosen track
+        float sessionWeight = _manualBoostPending ? 0.45f : 0.55f;
+        float anchorWeight = _manualBoostPending ? 0.35f : 0.20f;
+        _manualBoostPending = false;
+
         var rng = deterministicSeed == 0 ? Random.Shared : new Random(deterministicSeed);
-        var scored = new List<(TrackDescriptor Track, float Score)>(candidates.Count);
+        var scored = new List<(TrackDescriptor Track, SmartQueueTrackScore Detail)>(candidates.Count);
         Span<float> candidateVec = stackalloc float[Dimensions];
 
         for (int i = 0; i < candidates.Count; i++)
@@ -164,21 +257,28 @@ public sealed class SmartQueueSelector
                 continue;
 
             float score = 0f;
+            float sessionSim = 0f;
+            float immediateSim = 0f;
+            float tempoEnergy = 0f;
+            float skipPenalty = 0f;
+            float artistPenalty = 0f;
+            bool hasProfile = false;
 
             if (profiles.TryGetValue(candidate.Id, out var profile) && profile.HasEmbedding)
             {
+                hasProfile = true;
                 profile.UnpackEmbeddingToFloat(candidateVec);
 
                 if (_hasSessionVector)
                 {
-                    float sessionSim = SafeCosineSimilarity(_sessionVector, candidateVec);
-                    score += 0.55f * sessionSim;
+                    sessionSim = SafeCosineSimilarity(_sessionVector, candidateVec);
+                    score += sessionWeight * sessionSim;
                 }
 
                 if (hasCurrentVec)
                 {
-                    float immediateSim = SafeCosineSimilarity(currentVec, candidateVec);
-                    score += 0.20f * immediateSim;
+                    immediateSim = SafeCosineSimilarity(currentVec, candidateVec);
+                    score += anchorWeight * immediateSim;
                 }
 
                 // Repulsion away from early-skipped vectors in this session
@@ -193,12 +293,14 @@ public sealed class SmartQueueSelector
                         maxSkipPenalty = MathF.Max(maxSkipPenalty, weight * excess);
                     }
                 }
-                score -= 0.55f * maxSkipPenalty;
+                skipPenalty = 0.55f * maxSkipPenalty;
+                score -= skipPenalty;
 
                 // Smooth BPM & Energy continuity bonus
                 if (currentProfile is not null)
                 {
-                    score += 0.10f * ComputeTempoEnergyContinuity(currentProfile, profile);
+                    tempoEnergy = ComputeTempoEnergyContinuity(currentProfile, profile);
+                    score += 0.10f * tempoEnergy;
                 }
             }
             else
@@ -208,11 +310,16 @@ public sealed class SmartQueueSelector
             }
 
             // Long-term user affinity (Favorites + PlayCount + Completion ratio)
-            score += 0.15f * ComputeAffinityBonus(candidate, affinities);
+            float affinityRaw = ComputeAffinityBonus(candidate, affinities);
+            float affinityBonus = 0.15f * affinityRaw;
+            score += affinityBonus;
 
             // Artist spacing penalty to prevent monotonous blocks of the same artist
             if (IsArtistInCooldown(candidate.Artist))
-                score -= 0.22f;
+            {
+                artistPenalty = 0.22f;
+                score -= artistPenalty;
+            }
 
             if (isRecentlyPlayed)
                 score -= 0.80f;
@@ -220,10 +327,21 @@ public sealed class SmartQueueSelector
             // Subtle exploration jitter (0..0.025) so queues stay fresh
             score += (float)(rng.NextDouble() * 0.025);
 
-            scored.Add((candidate, score));
+            var detail = new SmartQueueTrackScore(
+                TrackId: candidate.Id,
+                TotalScore: score,
+                SessionSimilarity: sessionSim,
+                AnchorSimilarity: immediateSim,
+                TempoEnergyScore: tempoEnergy,
+                AffinityScore: affinityBonus,
+                SkipPenalty: skipPenalty,
+                ArtistPenalty: artistPenalty,
+                HasAcousticProfile: hasProfile);
+
+            scored.Add((candidate, detail));
         }
 
-        scored.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        scored.Sort(static (a, b) => b.Detail.TotalScore.CompareTo(a.Detail.TotalScore));
 
         // Greedy selection with dynamic artist spacing across the returned batch
         var selected = new List<TrackDescriptor>(Math.Min(count, scored.Count));
@@ -236,6 +354,7 @@ public sealed class SmartQueueSelector
         {
             int bestIdx = -1;
             float bestAdjusted = float.NegativeInfinity;
+            float bestBatchArtistPen = 0f;
 
             int searchWindow = Math.Min(scored.Count, 64 + pick * 8);
             for (int i = 0; i < searchWindow; i++)
@@ -243,17 +362,20 @@ public sealed class SmartQueueSelector
                 if (usedIndices[i])
                     continue;
 
-                float adj = scored[i].Score;
+                float adj = scored[i].Detail.TotalScore;
+                float batchPen = 0f;
                 if (!string.IsNullOrWhiteSpace(scored[i].Track.Artist) &&
                     ContainsIgnoreCase(batchRecentArtists, scored[i].Track.Artist))
                 {
-                    adj -= 0.20f;
+                    batchPen = 0.20f;
+                    adj -= batchPen;
                 }
 
                 if (adj > bestAdjusted)
                 {
                     bestAdjusted = adj;
                     bestIdx = i;
+                    bestBatchArtistPen = batchPen;
                 }
             }
 
@@ -264,6 +386,8 @@ public sealed class SmartQueueSelector
                     if (!usedIndices[i])
                     {
                         bestIdx = i;
+                        bestAdjusted = scored[i].Detail.TotalScore;
+                        bestBatchArtistPen = 0f;
                         break;
                     }
                 }
@@ -274,6 +398,12 @@ public sealed class SmartQueueSelector
 
             usedIndices[bestIdx] = true;
             var chosen = scored[bestIdx].Track;
+            var chosenDetail = scored[bestIdx].Detail with
+            {
+                TotalScore = bestAdjusted,
+                ArtistPenalty = scored[bestIdx].Detail.ArtistPenalty + bestBatchArtistPen
+            };
+            _lastScores[chosen.Id] = chosenDetail;
             selected.Add(chosen);
 
             if (!string.IsNullOrWhiteSpace(chosen.Artist))
@@ -285,6 +415,13 @@ public sealed class SmartQueueSelector
         }
 
         return selected;
+    }
+
+    private void AddInfluence(string kind, string title, string artist, string detail)
+    {
+        _influenceHistory.Insert(0, new SmartQueueInfluenceEvent(DateTime.Now, kind, title, artist, detail));
+        if (_influenceHistory.Count > MaxInfluenceHistory)
+            _influenceHistory.RemoveAt(_influenceHistory.Count - 1);
     }
 
     private void BlendIntoSessionVector(ReadOnlySpan<float> target, float alpha)
@@ -357,7 +494,6 @@ public sealed class SmartQueueSelector
         float tempoScore = 0.5f;
         if (prev.Bpm > 30f && next.Bpm > 30f)
         {
-            // Octave-invariant BPM distance (e.g. 75 BPM pairs smoothly with 75 or 150 BPM)
             float diff1 = MathF.Abs(prev.Bpm - next.Bpm);
             float diffHalf = MathF.Abs(prev.Bpm - (next.Bpm * 0.5f));
             float diffDouble = MathF.Abs(prev.Bpm - (next.Bpm * 2.0f));

@@ -8,17 +8,19 @@ using Exon.Core.Domain;
 namespace Exon.Android.UI.Controls;
 
 /// <summary>
-/// Ultra-low-power native Canvas waveform seekbar (160 bars).
-/// Zero allocations in OnDraw; adaptive refresh rate (~5-7 Hz only when visible and playing, 0 Hz when hidden/screen-off).
+/// Ultra-low-power native Canvas waveform seekbar (80 crisp Symfonium-style visual bars from 160-byte profile).
+/// - Automatically expands dynamic contrast on both legacy -42 dBFS profiles (no re-indexing required!)
+///   and new presence-weighted linear profiles so song cycles (intro / verse / drop / breakdown) stand out clearly.
+/// - Zero allocations in OnDraw; adaptive refresh rate (~5-7 Hz only when visible and playing, 0 Hz when hidden/screen-off).
 /// </summary>
 public sealed class WaveformSeekBarView : View
 {
-    private const int BarCount = TrackAudioProfile.WaveformBarCount;
+    private const int VisualBarCount = 128;
 
     private readonly Paint _unplayedPaint;
     private readonly Paint _playedPaint;
     private readonly Paint _cursorPaint;
-    private readonly float[] _normalizedBars = new float[BarCount];
+    private readonly float[] _normalizedBars = new float[VisualBarCount];
     private readonly Handler _uiHandler = new(Looper.MainLooper!);
     private readonly Action _tickAction;
 
@@ -32,6 +34,7 @@ public sealed class WaveformSeekBarView : View
 
     public event Action<long>? UserSeekRequested;
     public event Action<long, bool>? ScrubPreviewChanged;
+    public event Action<long, float, bool>? ScrubFractionChanged;
 
     public WaveformSeekBarView(Context context) : base(context)
     {
@@ -39,7 +42,7 @@ public sealed class WaveformSeekBarView : View
 
         _unplayedPaint = new Paint(PaintFlags.AntiAlias)
         {
-            Color = Color.ParseColor("#334155")
+            Color = Color.ParseColor("#2B394D")
         };
         _unplayedPaint.SetStyle(Paint.Style.Fill);
 
@@ -51,7 +54,7 @@ public sealed class WaveformSeekBarView : View
 
         _cursorPaint = new Paint(PaintFlags.AntiAlias)
         {
-            Color = Color.ParseColor("#F8FAFC"),
+            Color = Color.ParseColor("#FFFFFF"),
             StrokeWidth = Math.Max(2f, 2f * density)
         };
         _cursorPaint.SetStyle(Paint.Style.Stroke);
@@ -87,15 +90,111 @@ public sealed class WaveformSeekBarView : View
         if (peaks is null || peaks.Length == 0)
         {
             SetDefaultPlaceholderBars();
+            Invalidate();
+            return;
         }
-        else
+
+        // 1. Peak-preserving downsample (160 raw bytes -> 80 expressive visual bars)
+        Span<float> raw = stackalloc float[VisualBarCount];
+        for (int i = 0; i < VisualBarCount; i++)
         {
-            for (int i = 0; i < BarCount; i++)
+            int start = i * peaks.Length / VisualBarCount;
+            int end = Math.Max(start + 1, (i + 1) * peaks.Length / VisualBarCount);
+            float sum = 0f;
+            float maxV = 0f;
+            int count = 0;
+            for (int j = start; j < end && j < peaks.Length; j++)
             {
-                int srcIdx = i * peaks.Length / BarCount;
-                float norm = Math.Clamp(peaks[srcIdx] / 255f, 0.08f, 1.0f);
-                _normalizedBars[i] = norm;
+                float v = peaks[j] / 255f;
+                sum += v;
+                if (v > maxV) maxV = v;
+                count++;
             }
+            float avg = count > 0 ? sum / count : 0f;
+            raw[i] = (maxV * 0.58f) + (avg * 0.42f);
+        }
+
+        // 2. Analyze active (non-silent) distribution to auto-detect legacy -42 dBFS log profiles
+        Span<float> active = stackalloc float[VisualBarCount];
+        int activeCount = 0;
+        for (int i = 0; i < VisualBarCount; i++)
+        {
+            if (raw[i] > 0.06f)
+                active[activeCount++] = raw[i];
+        }
+
+        if (activeCount < 4)
+        {
+            for (int i = 0; i < VisualBarCount; i++)
+                _normalizedBars[i] = Math.Clamp(raw[i], 0.08f, 1.0f);
+            Invalidate();
+            return;
+        }
+
+        var activeSlice = active[..activeCount];
+        activeSlice.Sort();
+        float rawP15 = activeSlice[(int)(activeCount * 0.15f)];
+        float rawP96 = activeSlice[Math.Min(activeCount - 1, (int)(activeCount * 0.96f))];
+
+        // Legacy -42 dBFS profiles bunch almost all music in [0.60..1.00]:
+        // invert the -42 dB log curve back into linear amplitude so verse/chorus cycles immediately pop!
+        bool looksLegacyLogCompressed = rawP15 > 0.52f && (rawP96 - rawP15) < 0.38f;
+
+        Span<float> energy = stackalloc float[VisualBarCount];
+        int energyActiveCount = 0;
+        for (int i = 0; i < VisualBarCount; i++)
+        {
+            float v = raw[i];
+            if (v <= 0.05f)
+            {
+                energy[i] = 0f;
+                continue;
+            }
+
+            if (looksLegacyLogCompressed)
+            {
+                // Reverse old quantizer: mapped = (v - 8/255) / (247/255), db = -42 + mapped * 42
+                float mapped = Math.Clamp((v - 0.0314f) / 0.9686f, 0f, 1f);
+                float db = -42f + (mapped * 42f);
+                energy[i] = MathF.Pow(10f, db / 20f);
+            }
+            else
+            {
+                energy[i] = v;
+            }
+
+            if (energy[i] > 0.01f)
+                active[energyActiveCount++] = energy[i];
+        }
+
+        if (energyActiveCount < 4)
+        {
+            for (int i = 0; i < VisualBarCount; i++)
+                _normalizedBars[i] = Math.Clamp(energy[i], 0.08f, 1.0f);
+            Invalidate();
+            return;
+        }
+
+        // 3. Adaptive per-track contrast stretch [floor .. p96] + perceptual gamma (1.35)
+        var eSlice = active[..energyActiveCount];
+        eSlice.Sort();
+        float eP10 = eSlice[(int)(energyActiveCount * 0.10f)];
+        float eP96 = MathF.Max(eSlice[Math.Min(energyActiveCount - 1, (int)(energyActiveCount * 0.96f))], 1e-4f);
+
+        float floor = MathF.Min(eP10 * 0.72f, eP96 * 0.45f);
+        float range = MathF.Max(eP96 - floor, eP96 * 0.25f);
+
+        for (int i = 0; i < VisualBarCount; i++)
+        {
+            if (energy[i] <= 0.005f)
+            {
+                _normalizedBars[i] = 0.07f;
+                continue;
+            }
+
+            float norm = Math.Clamp((energy[i] - floor) / range, 0f, 1f);
+            float contrasted = MathF.Pow(norm, 1.35f);
+            _normalizedBars[i] = Math.Clamp(0.08f + (contrasted * 0.92f), 0.07f, 1.0f);
         }
 
         Invalidate();
@@ -126,8 +225,8 @@ public sealed class WaveformSeekBarView : View
         float centerY = PaddingTop + (h * 0.5f);
         float maxBarHeight = h * 0.88f;
 
-        float step = (float)w / BarCount;
-        float barWidth = Math.Max(1.5f, step * 0.64f);
+        float step = (float)w / VisualBarCount;
+        float barWidth = Math.Max(1.6f, step * 0.58f);
         float cornerRadius = barWidth * 0.5f;
 
         float progressFraction = _isScrubbing
@@ -161,7 +260,7 @@ public sealed class WaveformSeekBarView : View
         float cornerRadius,
         Paint paint)
     {
-        for (int i = 0; i < BarCount; i++)
+        for (int i = 0; i < VisualBarCount; i++)
         {
             float x = leftStart + (i * step) + ((step - barWidth) * 0.5f);
             float halfH = Math.Max(cornerRadius, (_normalizedBars[i] * maxBarHeight) * 0.5f);
@@ -185,12 +284,14 @@ public sealed class WaveformSeekBarView : View
                 _isScrubbing = true;
                 _scrubFraction = frac;
                 ScrubPreviewChanged?.Invoke(previewMs, true);
+                ScrubFractionChanged?.Invoke(previewMs, frac, true);
                 Invalidate();
                 return true;
 
             case MotionEventActions.Move:
                 _scrubFraction = frac;
                 ScrubPreviewChanged?.Invoke(previewMs, true);
+                ScrubFractionChanged?.Invoke(previewMs, frac, true);
                 Invalidate();
                 return true;
 
@@ -199,6 +300,7 @@ public sealed class WaveformSeekBarView : View
                 _isScrubbing = false;
                 _positionMs = previewMs;
                 ScrubPreviewChanged?.Invoke(previewMs, false);
+                ScrubFractionChanged?.Invoke(previewMs, frac, false);
                 UserSeekRequested?.Invoke(previewMs);
                 Invalidate();
                 UpdateSchedule();
@@ -208,6 +310,7 @@ public sealed class WaveformSeekBarView : View
                 Parent?.RequestDisallowInterceptTouchEvent(false);
                 _isScrubbing = false;
                 ScrubPreviewChanged?.Invoke(_positionMs, false);
+                ScrubFractionChanged?.Invoke(_positionMs, Math.Clamp((float)_positionMs / _durationMs, 0f, 1f), false);
                 Invalidate();
                 UpdateSchedule();
                 return true;
@@ -271,10 +374,11 @@ public sealed class WaveformSeekBarView : View
 
     private void SetDefaultPlaceholderBars()
     {
-        for (int i = 0; i < BarCount; i++)
+        for (int i = 0; i < VisualBarCount; i++)
         {
-            float wave = 0.22f + 0.14f * MathF.Sin(i * 0.22f) + 0.08f * MathF.Cos(i * 0.57f);
-            _normalizedBars[i] = Math.Clamp(wave, 0.10f, 0.55f);
+            float t = (float)i / VisualBarCount;
+            float wave = 0.22f + 0.32f * MathF.Sin(t * MathF.PI) + 0.16f * MathF.Sin(i * 0.45f) + 0.08f * MathF.Cos(i * 1.15f);
+            _normalizedBars[i] = Math.Clamp(wave, 0.10f, 0.78f);
         }
     }
 }

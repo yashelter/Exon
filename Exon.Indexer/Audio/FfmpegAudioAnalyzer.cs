@@ -94,11 +94,16 @@ public sealed class FfmpegAudioAnalyzer
             return new DecodedAudioMetrics(flat, 120f, 0.5f, 0f, 1.0f, samples);
         }
 
-        // 1. Fine RMS buckets (640 buckets -> quantized to 160 perceptual dBFS bars)
+        // 1. Fine RMS buckets (640 buckets):
+        //    - rmsBuckets: raw broadband RMS (exact for ReplayGain / LUFS calculation)
+        //    - visualBuckets: presence-weighted blend (broadband + high-pass pre-emphasis)
+        //      so vocal entries, percussion, and chorus/drop cycles stand out over flat sub-bass.
         int fineBucketCount = Math.Min(640, Math.Max(1, samples.Length / 256));
         var rmsBuckets = new float[fineBucketCount];
+        var visualBuckets = new float[fineBucketCount];
         float globalPeak = 0f;
         double globalSumSq = 0.0;
+        float prevSample = 0f;
 
         for (int b = 0; b < fineBucketCount; b++)
         {
@@ -110,15 +115,28 @@ public sealed class FfmpegAudioAnalyzer
 
             ReadOnlySpan<float> slice = samples.AsSpan(start, len);
             float dot = TensorPrimitives.Dot(slice, slice);
-            rmsBuckets[b] = MathF.Sqrt(MathF.Max(0f, dot / len));
+            float broadbandRms = MathF.Sqrt(MathF.Max(0f, dot / len));
+            rmsBuckets[b] = broadbandRms;
             globalSumSq += dot;
+
+            // 1-pole pre-emphasis (y = x[n] - 0.85 * x[n-1]) emphasizes >500 Hz musical dynamics
+            double preSumSq = 0.0;
+            for (int s = 0; s < len; s++)
+            {
+                float cur = slice[s];
+                float hp = cur - (0.85f * prevSample);
+                prevSample = cur;
+                preSumSq += (double)hp * hp;
+            }
+            float preRms = (float)Math.Sqrt(preSumSq / len);
+            visualBuckets[b] = (broadbandRms * 0.52f) + (preRms * 0.48f);
 
             float sliceMax = TensorPrimitives.MaxMagnitude(slice);
             if (sliceMax > globalPeak)
                 globalPeak = sliceMax;
         }
 
-        byte[] waveform = WaveformQuantizer.QuantizeRmsBuckets(rmsBuckets);
+        byte[] waveform = WaveformQuantizer.QuantizeRmsBuckets(visualBuckets);
 
         // 2. Integrated loudness & ReplayGain (-18 dBFS target with silence gating)
         double gatedSumSq = 0.0;

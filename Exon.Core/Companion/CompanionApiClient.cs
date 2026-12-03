@@ -40,6 +40,11 @@ public sealed record CompanionHealthDto(
     long IndexedProfileCount,
     long LatestVersion);
 
+public sealed record TrackDeleteResultDto(
+    bool DeletedFileOnServer,
+    bool TriggeredNavidromeScan,
+    string Message);
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     PropertyNameCaseInsensitive = true)]
@@ -47,6 +52,7 @@ public sealed record CompanionHealthDto(
 [JsonSerializable(typeof(ProfileBatchUpsertResponse))]
 [JsonSerializable(typeof(TelemetryBatchRequest))]
 [JsonSerializable(typeof(CompanionHealthDto))]
+[JsonSerializable(typeof(TrackDeleteResultDto))]
 [JsonSerializable(typeof(List<UserTrackAffinity>))]
 public partial class CompanionJsonContext : JsonSerializerContext
 {
@@ -166,6 +172,22 @@ public sealed class CompanionApiClient
             stream,
             CompanionJsonContext.Default.ListUserTrackAffinity,
             ct).ConfigureAwait(false)) ?? new List<UserTrackAffinity>();
+    }
+
+    public async Task<TrackDeleteResultDto> DeleteTrackAsync(string subsonicId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subsonicId);
+        string encoded = Uri.EscapeDataString(subsonicId);
+        using var req = CreateRequest(HttpMethod.Delete, $"/api/v1/tracks/{encoded}", includeAdminKey: false);
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return (await JsonSerializer.DeserializeAsync(
+            stream,
+            CompanionJsonContext.Default.TrackDeleteResultDto,
+            ct).ConfigureAwait(false))
+            ?? new TrackDeleteResultDto(false, false, "Deleted from companion.");
     }
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath, bool includeAdminKey)

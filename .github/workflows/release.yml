@@ -1,0 +1,141 @@
+name: Build and attach Android release
+
+on:
+  push:
+    tags: ["v*", "V*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing stable release tag, for example v1.2.3"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Resolve release version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[vV]?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Use a stable version tag such as v1.2.3"
+            exit 1
+          fi
+          if (( ${#BASH_REMATCH[1]} > 4 || ${#BASH_REMATCH[2]} > 3 || ${#BASH_REMATCH[3]} > 3 )); then
+            echo "::error::Version components exceed Android versionCode limits"
+            exit 1
+          fi
+          MAJOR=$((10#${BASH_REMATCH[1]}))
+          MINOR=$((10#${BASH_REMATCH[2]}))
+          PATCH=$((10#${BASH_REMATCH[3]}))
+          if (( MAJOR > 2099 || MINOR > 999 || PATCH > 999 )); then
+            echo "::error::Version components exceed Android versionCode limits"
+            exit 1
+          fi
+          CODE=$((MAJOR * 1000000 + MINOR * 1000 + PATCH))
+          if (( CODE < 2 )); then
+            echo "::error::Release versionCode must exceed the development versionCode 1"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$MAJOR.$MINOR.$PATCH" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.version.outputs.tag }}
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Run Core tests
+        run: dotnet test Exon.Core.Tests/Exon.Core.Tests.csproj -c Release
+
+      - name: Prepare persistent Android signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for NAME in KEYSTORE_BASE64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
+            if [ -z "${!NAME}" ]; then
+              echo "::error::Configure all four ANDROID signing secrets before publishing"
+              exit 1
+            fi
+          done
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/exon.keystore"
+          keytool -list -keystore "$RUNNER_TEMP/exon.keystore" +            -storepass:env KEYSTORE_PASS -alias "$KEY_ALIAS" > /dev/null
+
+      - name: Publish signed APK
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          dotnet publish Exon.Android/Exon.Android.csproj +            -c Release -f net10.0-android +            -p:AndroidPackageFormats=apk +            -p:ApplicationDisplayVersion="$VERSION" +            -p:ApplicationVersion="$VERSION_CODE" +            -p:Version="$VERSION" +            -p:GitHubRepository="$RELEASE_REPOSITORY" +            -p:AndroidKeyStore=true +            -p:AndroidSigningKeyStore="$RUNNER_TEMP/exon.keystore" +            -p:AndroidSigningStorePass=env:KEYSTORE_PASS +            -p:AndroidSigningKeyAlias="$KEY_ALIAS" +            -p:AndroidSigningKeyPass=env:KEY_PASS +            -o publish/android
+
+      - name: Verify signature and prepare release asset
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t APKS < <(find publish/android -name '*-Signed.apk')
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one signed universal APK"
+            exit 1
+          fi
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose "${APKS[0]}"
+          mkdir -p artifacts
+          cp "${APKS[0]}" "artifacts/Exon-$TAG-android.apk"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: android-apk
+          path: artifacts/Exon-*-android.apk
+          if-no-files-found: error
+
+      - name: Create release and attach APK
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$RELEASE_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$RELEASE_REPOSITORY" --title "Exon $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" artifacts/Exon-*-android.apk --repo "$RELEASE_REPOSITORY" --clobber
+
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/exon.keystore"

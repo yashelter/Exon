@@ -18,7 +18,7 @@ internal partial class StorageJsonContext : JsonSerializerContext
 /// Local SQLite storage engine for Exon.Android (WAL mode, low-flash-wear batched transactions).
 /// Enforces strict separation between Navidrome, LocalStorage, and YouTube sections.
 /// </summary>
-public sealed class ExonClientDatabase : IDisposable
+public sealed partial class ExonClientDatabase : IDisposable
 {
     private readonly string _connectionString;
 
@@ -158,6 +158,14 @@ public sealed class ExonClientDatabase : IDisposable
                 downloaded_unix INTEGER NOT NULL,
                 last_watched_unix INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS youtube_download_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id TEXT NOT NULL UNIQUE,
+                quality INTEGER NOT NULL,
+                started INTEGER NOT NULL DEFAULT 0,
+                network_retries INTEGER NOT NULL DEFAULT 0
+            );
             """;
         cmd.ExecuteNonQuery();
     }
@@ -197,6 +205,14 @@ public sealed class ExonClientDatabase : IDisposable
 
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
+        UpsertTracks(conn, tx, tracks, preserveLocalPaths);
+        tx.Commit();
+    }
+
+    private static void UpsertTracks(
+        SqliteConnection conn, SqliteTransaction tx, IReadOnlyList<TrackDescriptor> tracks,
+        bool preserveLocalPaths, bool preserveEngagement = false)
+    {
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
 
@@ -209,8 +225,13 @@ public sealed class ExonClientDatabase : IDisposable
             : """
               local_file_path = excluded.local_file_path,
               local_video_path = excluded.local_video_path,
-              play_count = excluded.play_count
               """;
+        if (!preserveLocalPaths)
+        {
+            localConflictSql += preserveEngagement
+                ? " play_count = tracks.play_count"
+                : " play_count = excluded.play_count";
+        }
 
         cmd.CommandText = $"""
             INSERT INTO tracks (
@@ -233,7 +254,7 @@ public sealed class ExonClientDatabase : IDisposable
                 bitrate_kbps = excluded.bitrate_kbps,
                 sample_rate_hz = excluded.sample_rate_hz,
                 bit_depth = excluded.bit_depth,
-                is_favorite = excluded.is_favorite,
+                is_favorite = {(preserveEngagement ? "tracks.is_favorite" : "excluded.is_favorite")},
                 rg_track_db = COALESCE(excluded.rg_track_db, tracks.rg_track_db),
                 rg_peak = COALESCE(excluded.rg_peak, tracks.rg_peak),
                 cover_art = COALESCE(excluded.cover_art, tracks.cover_art),
@@ -263,7 +284,7 @@ public sealed class ExonClientDatabase : IDisposable
         var pSize = cmd.Parameters.Add("$size", SqliteType.Integer);
         var pUpd = cmd.Parameters.Add("$upd", SqliteType.Integer);
 
-        foreach (var t in tracks)
+        foreach (TrackDescriptor t in tracks)
         {
             pId.Value = t.Id;
             pSec.Value = (int)t.Section;
@@ -287,8 +308,6 @@ public sealed class ExonClientDatabase : IDisposable
             pUpd.Value = t.UpdatedAtUnix > 0 ? t.UpdatedAtUnix : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             cmd.ExecuteNonQuery();
         }
-
-        tx.Commit();
     }
 
     public List<TrackDescriptor> GetTracks(MediaSection section, bool favoritesOnly = false, string? searchQuery = null)
@@ -887,11 +906,60 @@ public sealed class ExonClientDatabase : IDisposable
     {
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
+        UpsertYouTubeDownload(conn, tx, rec);
+        tx.Commit();
+    }
 
-        using (var cmd = conn.CreateCommand())
+    public bool SaveCompletedYouTubeDownload(TrackDescriptor track, YouTubeDownloadRecord record, int? jobId = null)
+    {
+        using SqliteConnection conn = OpenConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        if (jobId is int id && !RemoveYouTubeJob(conn, tx, id))
+        {
+            return false;
+        }
+
+        UpsertTracks(conn, tx, [track], preserveLocalPaths: false, preserveEngagement: true);
+        UpsertYouTubeDownload(conn, tx, record, preserveProgress: true);
+        tx.Commit();
+        return true;
+    }
+
+    public IReadOnlyCollection<string> GetPublishedYouTubePaths()
+    {
+        using SqliteConnection conn = OpenConnection();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT audio_path FROM youtube_downloads
+            UNION SELECT video_path FROM youtube_downloads WHERE video_path IS NOT NULL;
+            """;
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        HashSet<string> paths = new(StringComparer.Ordinal);
+        while (reader.Read())
+        {
+            paths.Add(reader.GetString(0));
+        }
+        return paths;
+    }
+
+    private static void UpsertYouTubeDownload(
+        SqliteConnection conn, SqliteTransaction tx, YouTubeDownloadRecord rec, bool preserveProgress = false)
+    {
+        using (SqliteCommand cmd = conn.CreateCommand())
         {
             cmd.Transaction = tx;
-            cmd.CommandText = """
+            string progressConflictSql = preserveProgress ? """
+                title = excluded.title,
+                author = excluded.author,
+                duration_ms = excluded.duration_ms,
+                downloaded_unix = excluded.downloaded_unix
+                """ : """
+                last_position_ms = excluded.last_position_ms,
+                preferred_speed = excluded.preferred_speed,
+                is_fully_watched = excluded.is_fully_watched,
+                last_watched_unix = excluded.last_watched_unix
+                """;
+            cmd.CommandText = $"""
                 INSERT INTO youtube_downloads (
                     track_id, video_id, title, author, duration_ms,
                     audio_path, video_path, total_bytes, last_position_ms,
@@ -905,10 +973,7 @@ public sealed class ExonClientDatabase : IDisposable
                     audio_path = excluded.audio_path,
                     video_path = excluded.video_path,
                     total_bytes = excluded.total_bytes,
-                    last_position_ms = excluded.last_position_ms,
-                    preferred_speed = excluded.preferred_speed,
-                    is_fully_watched = excluded.is_fully_watched,
-                    last_watched_unix = excluded.last_watched_unix;
+                    {progressConflictSql};
                 """;
             cmd.Parameters.AddWithValue("$tid", rec.TrackId);
             cmd.Parameters.AddWithValue("$vid", rec.VideoId);
@@ -925,8 +990,6 @@ public sealed class ExonClientDatabase : IDisposable
             cmd.Parameters.AddWithValue("$lw", rec.LastWatchedAtUnix);
             cmd.ExecuteNonQuery();
         }
-
-        tx.Commit();
     }
 
     public void UpdateYouTubeProgress(string trackId, long positionMs, long durationMs, float speed)
@@ -965,12 +1028,26 @@ public sealed class ExonClientDatabase : IDisposable
         return r.Read() ? ReadYouTubeRecord(r) : null;
     }
 
+    public Dictionary<string, (long LastPositionMs, long DurationMs, bool IsFullyWatched)> GetAllYouTubeProgressMap()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT track_id, last_position_ms, duration_ms, is_fully_watched FROM youtube_downloads;";
+        var map = new Dictionary<string, (long, long, bool)>(StringComparer.Ordinal);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            map[r.GetString(0)] = (r.GetInt64(1), r.GetInt64(2), r.GetInt32(3) != 0);
+        }
+        return map;
+    }
+
     /// <summary>
     /// Selects oldest YouTube downloads to evict when storage exceeds maxQuotaBytes.
     /// Never evicts items marked as Favorite ("Понравившиеся") or referenced in any YouTube playlist.
     /// Prioritizes fully watched videos before unwatched ones.
     /// </summary>
-    public List<YouTubeDownloadRecord> SelectYouTubeEvictionCandidates(long maxQuotaBytes)
+    public IReadOnlyList<YouTubeDownloadRecord> SelectYouTubeEvictionCandidates(long maxQuotaBytes, string? keepTrackId = null)
     {
         if (maxQuotaBytes <= 0)
             return new List<YouTubeDownloadRecord>();
@@ -999,8 +1076,10 @@ public sealed class ExonClientDatabase : IDisposable
             LEFT JOIN tracks t ON t.id = yd.track_id
             WHERE COALESCE(t.is_favorite, 0) = 0
               AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = yd.track_id)
+              AND ($keep IS NULL OR yd.track_id <> $keep)
             ORDER BY yd.is_fully_watched DESC, yd.last_watched_unix ASC;
             """;
+        cmd.Parameters.AddWithValue("$keep", (object?)keepTrackId ?? DBNull.Value);
 
         long accumulated = 0;
         using var r = cmd.ExecuteReader();
@@ -1016,12 +1095,23 @@ public sealed class ExonClientDatabase : IDisposable
 
     public void RemoveYouTubeDownloadRecord(string trackId)
     {
+        DeleteTrackCompletely(trackId);
+    }
+
+    public void DeleteTrackCompletely(string trackId)
+    {
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
         using (var c1 = conn.CreateCommand())
         {
             c1.Transaction = tx;
-            c1.CommandText = "DELETE FROM youtube_downloads WHERE track_id = $id; DELETE FROM tracks WHERE id = $id;";
+            c1.CommandText = """
+                DELETE FROM youtube_downloads WHERE track_id = $id;
+                DELETE FROM playlist_tracks WHERE track_id = $id;
+                DELETE FROM track_profiles WHERE track_id = $id;
+                DELETE FROM user_affinity WHERE track_id = $id;
+                DELETE FROM tracks WHERE id = $id;
+                """;
             c1.Parameters.AddWithValue("$id", trackId);
             c1.ExecuteNonQuery();
         }

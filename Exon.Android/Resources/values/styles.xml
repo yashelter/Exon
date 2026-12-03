@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.Exon.Obsidian" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/obsidian_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
+    <color name="obsidian_bg">#06090E</color>
+</resources>

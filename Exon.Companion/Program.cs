@@ -116,6 +116,85 @@ public static class CompanionAppFactory
             return Results.Ok(repo.GetUserAffinities(user));
         });
 
+        app.MapDelete("/api/v1/tracks/{subsonicId}", async (
+            string subsonicId,
+            HttpContext ctx,
+            NavidromeTokenValidator auth,
+            CompanionRepository repo,
+            IHttpClientFactory httpFactory) =>
+        {
+            string? user = await auth.AuthenticateSubsonicUserAsync(ctx, ctx.RequestAborted);
+            if (user is null)
+                return Results.Unauthorized();
+
+            string? storedFingerprint = repo.DeleteProfile(subsonicId);
+            string? musicRoot = builder.Configuration["EXON_MUSIC_DIR"];
+            string navUrl = (builder.Configuration["NAVIDROME_INTERNAL_URL"] ?? "http://navidrome:4533").TrimEnd('/');
+
+            string? subUser = ctx.Request.Headers["X-Subsonic-User"].ToString();
+            string? subToken = ctx.Request.Headers["X-Subsonic-Token"].ToString();
+            string? subSalt = ctx.Request.Headers["X-Subsonic-Salt"].ToString();
+
+            bool deletedFile = false;
+            bool triggeredScan = false;
+            string message;
+
+            if (!string.IsNullOrWhiteSpace(musicRoot) && Directory.Exists(musicRoot))
+            {
+                string? relPath = null;
+                try
+                {
+                    var client = httpFactory.CreateClient();
+                    string getSongUrl = $"{navUrl}/rest/getSong.view?u={Uri.EscapeDataString(subUser)}&t={Uri.EscapeDataString(subToken)}&s={Uri.EscapeDataString(subSalt)}&v=1.16.1&c=ExonCompanion&f=json&id={Uri.EscapeDataString(subsonicId)}";
+                    string json = await client.GetStringAsync(getSongUrl, ctx.RequestAborted);
+                    using var doc = System.Text.Json.JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("subsonic-response", out var sr) &&
+                        sr.TryGetProperty("song", out var song) &&
+                        song.TryGetProperty("path", out var pEl))
+                    {
+                        relPath = pEl.GetString();
+                    }
+                }
+                catch { }
+
+                if (string.IsNullOrWhiteSpace(relPath) &&
+                    !string.IsNullOrWhiteSpace(storedFingerprint) &&
+                    storedFingerprint.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
+                {
+                    relPath = storedFingerprint["path:".Length..];
+                }
+
+                if (!string.IsNullOrWhiteSpace(relPath))
+                {
+                    string fullRoot = Path.GetFullPath(musicRoot);
+                    string candidate = Path.GetFullPath(Path.Combine(fullRoot, relPath.TrimStart('/', '\\')));
+                    if (candidate.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal) && File.Exists(candidate))
+                    {
+                        File.Delete(candidate);
+                        deletedFile = true;
+                        try
+                        {
+                            var client = httpFactory.CreateClient();
+                            string scanUrl = $"{navUrl}/rest/startScan.view?u={Uri.EscapeDataString(subUser)}&t={Uri.EscapeDataString(subToken)}&s={Uri.EscapeDataString(subSalt)}&v=1.16.1&c=ExonCompanion&f=json";
+                            await client.GetAsync(scanUrl, ctx.RequestAborted);
+                            triggeredScan = true;
+                        }
+                        catch { }
+                    }
+                }
+
+                message = deletedFile
+                    ? "Файл удалён на сервере Navidrome и запущено пересканирование."
+                    : "Профиль удалён в Companion, но аудиофайл не найден в EXON_MUSIC_DIR.";
+            }
+            else
+            {
+                message = "Удалено локально и в Companion. Для физического удаления файлов в Navidrome смонтируй папку музыки в EXON_MUSIC_DIR в docker-compose.yml.";
+            }
+
+            return Results.Ok(new TrackDeleteResultDto(deletedFile, triggeredScan, message));
+        });
+
         return app;
     }
 }

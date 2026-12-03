@@ -1,8 +1,8 @@
-using System.Threading;
 using Android.App;
 using Android.Content;
 using Android.OS;
 using Android.Widget;
+using Exon.Android.Diagnostics;
 
 namespace Exon.Android.Sections.YouTube;
 
@@ -36,25 +36,33 @@ public sealed class ShareReceiverActivity : Activity
 
         string[] options =
         {
-            "⬇ Видео + Звук (1080p, аппаратный декодер)",
-            "⬇ Видео + Звук (720p, экономия места)",
-            "🎵 Только аудио (Opus 160 kbps — минимум батареи)"
+            "Видео со звуком до 1080p",
+            "Видео со звуком до 720p",
+            "Только аудио"
         };
 
         new AlertDialog.Builder(this)
             .SetTitle($"Скачать с YouTube ({videoId})")
             .SetItems(options, (_, args) =>
             {
-                var quality = args.Which switch
+                YouTubeDownloadQuality quality = args.Which switch
                 {
                     0 => YouTubeDownloadQuality.Video1080p,
                     1 => YouTubeDownloadQuality.Video720p,
                     _ => YouTubeDownloadQuality.AudioOnlyOpus
                 };
 
-                Toast.MakeText(this, "Загрузка запущена в фоне...", ToastLength.Short)?.Show();
-                var yt = ExonApp.Services.YouTube;
-                _ = yt.DownloadAsync(videoId, quality, CancellationToken.None);
+                try
+                {
+                    bool queued = ExonApp.Services.YouTubeDownloads.Enqueue(videoId, quality);
+                    string message = queued ? "Загрузка YouTube добавлена в очередь." : "Ролик уже в очереди загрузок.";
+                    Toast.MakeText(this, message, ToastLength.Short)?.Show();
+                }
+                catch (Exception ex)
+                {
+                    ExonLog.Error("YouTube", $"Could not schedule shared video {videoId}.", ex);
+                    Toast.MakeText(this, "Ошибка YouTube — детали в Настройки → Логи", ToastLength.Short)?.Show();
+                }
                 Finish();
             })
             .SetOnCancelListener(new FinishOnCancel(this))
