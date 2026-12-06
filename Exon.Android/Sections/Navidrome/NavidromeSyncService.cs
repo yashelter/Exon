@@ -3,9 +3,12 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Exon.Android.Diagnostics;
 using Exon.Core.Companion;
 using Exon.Core.Domain;
 using Exon.Core.Storage;
@@ -15,12 +18,17 @@ namespace Exon.Android.Sections.Navidrome;
 
 public sealed class NavidromeSyncService
 {
+    private const int DOWNLOAD_ATTEMPTS = 3;
+    private const int DOWNLOAD_BUFFER_SIZE = 65_536;
+    private const int DOWNLOAD_RETRY_DELAY_MS = 750;
+
     private readonly ExonClientDatabase _db;
     private readonly OpenSubsonicClient _subsonic;
     private readonly CompanionApiClient _companion;
     private readonly HttpClient _http;
     private readonly string _offlineDir;
     private readonly ConcurrentDictionary<string, byte> _activeDownloads = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _favoriteSyncGate = new(1, 1);
 
     public event Action<string>? SyncStatusChanged;
     public event Action? DownloadStateChanged;
@@ -160,16 +168,24 @@ public sealed class NavidromeSyncService
         }
         catch { }
 
-        SyncStatusChanged?.Invoke($"Синхронизировано: {tracks.Count} треков (+{deltaCount} профилей)");
-
+        string syncStatus = $"Медиатека обновлена: {tracks.Count} треков (+{deltaCount} профилей).";
         if (AutoDownloadOnSync)
         {
-            var missing = _db.GetTracks(MediaSection.Navidrome).Where(t => !t.IsDownloadedLocally).ToList();
+            List<TrackDescriptor> missing = _db.GetTracks(MediaSection.Navidrome)
+                .Where(t => !File.Exists(t.LocalFilePath)).ToList();
             if (missing.Count > 0)
             {
-                SyncStatusChanged?.Invoke($"Автоскачивание: {missing.Count} треков в фоне...");
+                SyncStatusChanged?.Invoke($"{syncStatus} В очереди на скачивание: {missing.Count}.");
                 _ = Task.Run(() => DownloadTrackBatchOfflineAsync(missing, forceRedownload: false, CancellationToken.None));
             }
+            else
+            {
+                SyncStatusChanged?.Invoke($"{syncStatus} Все треки доступны офлайн.");
+            }
+        }
+        else
+        {
+            SyncStatusChanged?.Invoke($"{syncStatus} Автоскачивание выключено.");
         }
 
         return (tracks.Count, deltaCount);
@@ -201,21 +217,35 @@ public sealed class NavidromeSyncService
         }
     }
 
-    public async Task ToggleFavoriteAsync(TrackDescriptor track, CancellationToken ct = default)
+    public async Task SyncFavoriteAsync(string externalId, bool isFavorite, CancellationToken ct = default)
     {
-        bool nextFav = !track.IsFavorite;
-        _db.SetTrackFavorite(track.Id, nextFav);
-
         if (!IsConfigured)
+        {
             return;
+        }
 
         try
         {
-            await _subsonic.SetFavoriteAsync(track.ExternalId, nextFav, ct).ConfigureAwait(false);
+            await SendLatestFavoriteAsync(externalId, isFavorite, ct).ConfigureAwait(false);
         }
-        catch
+        catch (Exception) when (!ct.IsCancellationRequested)
         {
-            _db.EnqueuePendingSyncAction(PendingActionType.SetFavorite, track.ExternalId, nextFav ? "1" : "0");
+            _db.EnqueuePendingSyncAction(PendingActionType.SetFavorite, externalId, isFavorite ? "1" : "0");
+        }
+    }
+
+    private async Task SendLatestFavoriteAsync(string externalId, bool fallbackFavorite, CancellationToken ct)
+    {
+        await _favoriteSyncGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string trackId = TrackDescriptor.MakeId(MediaSection.Navidrome, externalId);
+            bool isFavorite = _db.GetTrackById(trackId)?.IsFavorite ?? fallbackFavorite;
+            await _subsonic.SetFavoriteAsync(externalId, isFavorite, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _favoriteSyncGate.Release();
         }
     }
 
@@ -296,55 +326,117 @@ public sealed class NavidromeSyncService
         bool forceRedownload = false,
         CancellationToken ct = default)
     {
-        if (!IsConfigured || track.Section != MediaSection.Navidrome)
+        if (!IsConfigured)
+        {
+            throw new InvalidOperationException("Сначала настройте подключение к Navidrome.");
+        }
+
+        if (track.Section != MediaSection.Navidrome || !_activeDownloads.TryAdd(track.Id, 1))
+        {
             return null;
+        }
 
-        if (!forceRedownload && !string.IsNullOrWhiteSpace(track.LocalFilePath) && File.Exists(track.LocalFilePath))
-            return track.LocalFilePath;
-
-        if (!_activeDownloads.TryAdd(track.Id, 1))
-            return null;
-
-        DownloadStateChanged?.Invoke();
+        string? tempPath = null;
         try
         {
+            string? localPath = _db.GetTrackById(track.Id)?.LocalFilePath;
+            if (!forceRedownload && File.Exists(localPath))
+            {
+                return null;
+            }
+
             string ext = string.IsNullOrWhiteSpace(track.Codec) ? "flac" : track.Codec.TrimStart('.').ToLowerInvariant();
             string safeId = string.Concat(track.ExternalId.Where(char.IsLetterOrDigit));
             if (string.IsNullOrEmpty(safeId))
-                safeId = Guid.NewGuid().ToString("N");
-
-            string destPath = Path.Combine(_offlineDir, $"{safeId}.{ext}");
-            string tempPath = $"{destPath}.part";
-
-            SyncStatusChanged?.Invoke($"⬇ Загрузка: {track.Title}...");
-            Uri downloadUri = _subsonic.BuildDownloadUri(track.ExternalId);
-            using var resp = await _http.GetAsync(downloadUri, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-
-            await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-            await using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
             {
-                await netStream.CopyToAsync(fs, 65536, ct).ConfigureAwait(false);
+                safeId = Guid.NewGuid().ToString("N");
             }
 
-            if (File.Exists(destPath))
-                File.Delete(destPath);
-            File.Move(tempPath, destPath);
+            string destPath = Path.Combine(_offlineDir, $"{safeId}.{ext}");
+            tempPath = $"{destPath}.part";
+
+            DownloadStateChanged?.Invoke();
+            SyncStatusChanged?.Invoke($"⬇ Загрузка: {track.Title}...");
+            for (int attempt = 1; ; attempt++)
+            {
+                Uri downloadUri = attempt == DOWNLOAD_ATTEMPTS
+                    ? _subsonic.BuildStreamUri(track.ExternalId)
+                    : _subsonic.BuildDownloadUri(track.ExternalId);
+                try
+                {
+                    await TransferTrackAsync(downloadUri, tempPath, ct).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception ex) when (attempt < DOWNLOAD_ATTEMPTS && !ct.IsCancellationRequested && IsTransientDownloadFailure(ex))
+                {
+                    SyncStatusChanged?.Invoke($"Повтор загрузки «{track.Title}» ({attempt + 1}/{DOWNLOAD_ATTEMPTS})");
+                    await Task.Delay(DOWNLOAD_RETRY_DELAY_MS, ct).ConfigureAwait(false);
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            File.Move(tempPath, destPath, overwrite: true);
 
             _db.SetTrackLocalPath(track.Id, destPath);
-            var refreshed = _db.GetTrackById(track.Id);
-            if (refreshed is not null)
-                ExonApp.Services.Playback.RefreshTrackInActiveQueue(refreshed);
+            ExonApp.Services.Playback.RefreshTrackInActiveQueue(track.Id);
 
             SyncStatusChanged?.Invoke($"✓ Скачано офлайн: {track.Title}");
             return destPath;
         }
         finally
         {
+            if (tempPath is not null)
+            {
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch (IOException ex)
+                {
+                    ExonLog.Warn("Navidrome", $"Could not remove partial download for track {track.Id}.", ex);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    ExonLog.Warn("Navidrome", $"Could not remove partial download for track {track.Id}.", ex);
+                }
+            }
+
             _activeDownloads.TryRemove(track.Id, out _);
             DownloadStateChanged?.Invoke();
         }
     }
+
+    private async Task TransferTrackAsync(Uri downloadUri, string tempPath, CancellationToken ct)
+    {
+        using HttpResponseMessage response = await _http.GetAsync(downloadUri, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        string? mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (response.StatusCode != HttpStatusCode.OK ||
+            mediaType is "application/json" or "application/xml" or "text/xml" or "text/html")
+        {
+            throw new InvalidDataException("Сервер Navidrome не вернул аудиофайл.");
+        }
+
+        await using Stream source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using FileStream file = new(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, DOWNLOAD_BUFFER_SIZE, useAsync: true);
+        await source.CopyToAsync(file, DOWNLOAD_BUFFER_SIZE, ct).ConfigureAwait(false);
+        long? expectedBytes = response.Content.Headers.ContentLength;
+        if (file.Length == 0 || (expectedBytes.HasValue && file.Length != expectedBytes.Value))
+        {
+            throw new HttpIOException(HttpRequestError.ResponseEnded, "Navidrome returned an incomplete audio file.");
+        }
+    }
+
+    private static bool IsTransientDownloadFailure(Exception ex) =>
+        ex is HttpIOException { HttpRequestError: HttpRequestError.ResponseEnded }
+        or HttpRequestException
+        {
+            StatusCode: null or HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway
+                or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout
+        }
+        or OperationCanceledException { InnerException: TimeoutException }
+        or IOException { InnerException: SocketException };
 
     public void DeleteOfflineCopy(TrackDescriptor track)
     {
@@ -354,9 +446,7 @@ public sealed class NavidromeSyncService
         }
 
         _db.SetTrackLocalPath(track.Id, null);
-        var refreshed = _db.GetTrackById(track.Id);
-        if (refreshed is not null)
-            ExonApp.Services.Playback.RefreshTrackInActiveQueue(refreshed);
+        ExonApp.Services.Playback.RefreshTrackInActiveQueue(track.Id);
 
         DownloadStateChanged?.Invoke();
     }
@@ -366,26 +456,40 @@ public sealed class NavidromeSyncService
         bool forceRedownload = false,
         CancellationToken ct = default)
     {
+        if (!IsConfigured)
+        {
+            SyncStatusChanged?.Invoke("Сначала настройте подключение к Navidrome.");
+            return 0;
+        }
+
         int downloaded = 0;
+        int failed = 0;
         for (int i = 0; i < tracks.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            if (!forceRedownload && tracks[i].IsDownloadedLocally && File.Exists(tracks[i].LocalFilePath))
+            TrackDescriptor track = tracks[i];
+            if (!forceRedownload && File.Exists(track.LocalFilePath))
+            {
                 continue;
+            }
 
-            SyncStatusChanged?.Invoke($"⬇ Загрузка ({i + 1}/{tracks.Count}): {tracks[i].Title}");
+            SyncStatusChanged?.Invoke($"⬇ Загрузка ({i + 1}/{tracks.Count}): {track.Title}");
             try
             {
-                string? path = await DownloadTrackOfflineAsync(tracks[i], forceRedownload, ct).ConfigureAwait(false);
+                string? path = await DownloadTrackOfflineAsync(track, forceRedownload, ct).ConfigureAwait(false);
                 if (path is not null)
+                {
                     downloaded++;
+                }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                SyncStatusChanged?.Invoke($"Ошибка загрузки «{tracks[i].Title}»: {ex.Message}");
+                failed++;
+                ExonLog.Error("Navidrome", $"Offline download failed for track {track.Id} ({track.Title}).", ex);
+                SyncStatusChanged?.Invoke($"Не удалось скачать «{track.Title}».");
             }
         }
-        SyncStatusChanged?.Invoke($"✓ Завершено! Скачано офлайн треков: {downloaded}");
+        SyncStatusChanged?.Invoke($"Скачано офлайн: {downloaded}. Ошибок загрузки: {failed}.");
         return downloaded;
     }
 
@@ -402,7 +506,7 @@ public sealed class NavidromeSyncService
                 switch (act.ActionType)
                 {
                     case PendingActionType.SetFavorite:
-                        await _subsonic.SetFavoriteAsync(act.TargetId, act.PayloadJson == "1", ct).ConfigureAwait(false);
+                        await SendLatestFavoriteAsync(act.TargetId, act.PayloadJson == "1", ct).ConfigureAwait(false);
                         break;
                     case PendingActionType.ScrobblePlay:
                         long unix = long.TryParse(act.PayloadJson, out long u) ? u : act.CreatedAtUnix;

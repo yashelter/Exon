@@ -33,6 +33,8 @@ namespace Exon.Android;
     ConfigurationChanges = ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.Orientation)]
 public sealed class MainActivity : AppCompatActivity
 {
+    private const long PLAYBACK_PROGRESS_INTERVAL_MS = 450;
+
     private enum SubTab
     {
         Library = 0,
@@ -52,6 +54,7 @@ public sealed class MainActivity : AppCompatActivity
     private bool _searchOpen;
     private bool _isSettingsTabActive;
     private bool _isFullPlayerExpanded;
+    private bool _isStarted;
     private bool _userVideoEnabled = true;
     private string? _pendingBrowserHandoffVideoId;
     private long _pendingBrowserHandoffPosMs;
@@ -68,7 +71,7 @@ public sealed class MainActivity : AppCompatActivity
 
     private readonly Handler _uiHandler = new(Looper.MainLooper!);
     private Action? _hideToastAction;
-    private Action? _miniProgressTick;
+    private Action? _playbackProgressTick;
     private Action? _onLogChangedHandler;
 
     // Layer 1: Obsidian Library Shell
@@ -178,13 +181,14 @@ public sealed class MainActivity : AppCompatActivity
         RequestStartupPermissionsIfNeeded();
         _svc.Playback.EnsureMediaSessionControllerConnected();
 
-        _miniProgressTick = OnMiniProgressTick;
+        _playbackProgressTick = OnPlaybackProgressTick;
         RefreshAllUi(rebuildPages: true);
     }
 
     protected override void OnStart()
     {
         base.OnStart();
+        _isStarted = true;
         bool ytBrowserActive = !_isSettingsTabActive
             && _svc.Playback.ActiveSection == MediaSection.YouTube
             && _currentSubTab == SubTab.YouTubeBrowser
@@ -192,7 +196,7 @@ public sealed class MainActivity : AppCompatActivity
         _ytBrowserView.SetTabVisible(ytBrowserActive);
         UpdateVideoSurfaceVisibility();
         _waveformView.SetHostActive(_isFullPlayerExpanded && !IsInPictureInPictureMode);
-        ScheduleMiniProgressTick();
+        SchedulePlaybackProgressTick();
         _settingsView.RefreshState();
         _bottomNav.SetHasErrorsBadge(ExonLog.GetErrorCount() > 0);
         RefreshYouTubeDownloadQueueUi();
@@ -251,10 +255,13 @@ public sealed class MainActivity : AppCompatActivity
 
     protected override void OnStop()
     {
+        _isStarted = false;
         _svc.Playback.FlushPersistState();
         _ytBrowserView.SetTabVisible(false);
-        if (_miniProgressTick is not null)
-            _uiHandler.RemoveCallbacks(_miniProgressTick);
+        if (_playbackProgressTick is not null)
+        {
+            _uiHandler.RemoveCallbacks(_playbackProgressTick);
+        }
 
         if (!IsInPictureInPictureMode)
         {
@@ -275,6 +282,8 @@ public sealed class MainActivity : AppCompatActivity
     protected override void OnDestroy()
     {
         _svc.Playback.FlushPersistState();
+        _svc.Playback.StateChanged -= OnPlaybackStateChanged;
+        _svc.Playback.FavoriteChanged -= OnPlaybackFavoriteChanged;
         _svc.AppUpdates.StateChanged -= OnAppUpdateStateChanged;
         _svc.YouTube.StatusChanged -= OnYouTubeDownloadStatus;
         _svc.YouTubeDownloads.Finished -= OnYouTubeDownloadStatus;
@@ -567,11 +576,11 @@ public sealed class MainActivity : AppCompatActivity
             Alpha = 0f,
             Visibility = ViewStates.Gone
         };
-        _toastPill.SetSingleLine(true);
+        _toastPill.SetMaxLines(2);
         _toastPill.SetTextColor(ObsidianColors.TextPrimary);
         _toastPill.SetPadding(Dp(14), Dp(10), Dp(14), Dp(10));
-        _toastPill.Elevation = Dp(8);
-        _libraryShell.AddView(_toastPill, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent, GravityFlags.Bottom)
+        _toastPill.Elevation = Dp(24);
+        _rootFrame.AddView(_toastPill, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent, GravityFlags.Bottom)
         {
             LeftMargin = Dp(16),
             RightMargin = Dp(16),
@@ -1281,6 +1290,7 @@ public sealed class MainActivity : AppCompatActivity
         UpdateVideoSurfaceVisibility();
         _waveformView.SetHostActive(expanded && !IsInPictureInPictureMode);
         RefreshPlayerControls();
+        SchedulePlaybackProgressTick();
     }
 
     private void ShowQueueOverlay(bool visible)
@@ -1403,11 +1413,8 @@ public sealed class MainActivity : AppCompatActivity
     private void WireServiceEvents()
     {
         _svc.AppUpdates.StateChanged += OnAppUpdateStateChanged;
-        _svc.Playback.StateChanged += () => RunOnUiThread(() =>
-        {
-            RefreshPlayerControls();
-            ScheduleMiniProgressTick();
-        });
+        _svc.Playback.StateChanged += OnPlaybackStateChanged;
+        _svc.Playback.FavoriteChanged += OnPlaybackFavoriteChanged;
         _svc.Playback.PlaybackErrorOccurred += err => RunOnUiThread(() => ShowToast(err));
         _svc.Playback.CurrentTrackChanged += (track, profile) => RunOnUiThread(() =>
         {
@@ -1438,6 +1445,14 @@ public sealed class MainActivity : AppCompatActivity
         });
         ExonLog.EntriesChanged += _onLogChangedHandler;
     }
+
+    private void OnPlaybackStateChanged() => RunOnUiThread(() =>
+    {
+        RefreshPlayerControls();
+        SchedulePlaybackProgressTick();
+    });
+
+    private void OnPlaybackFavoriteChanged() => RunOnUiThread(RefreshListContent);
 
     private void OnAppUpdateStateChanged() => RunOnUiThread(() => _settingsView.RefreshAppUpdate());
 
@@ -1800,13 +1815,16 @@ public sealed class MainActivity : AppCompatActivity
     private void RefreshPlayerControls()
     {
         var cur = _svc.Playback.CurrentTrack;
-        var (posMs, durMs, isPlaying) = _svc.Playback.GetLiveProgress();
+        (long posMs, long durMs, bool isPlaying) = _svc.Playback.GetLiveProgress();
         var sec = _svc.Playback.ActiveSection;
         Color accent = ObsidianColors.ForSection(sec);
 
         _fpBtnQueue.Text = $"Очередь ({_svc.Playback.ActiveQueue.Count})";
         if (_queueOverlay.Visibility == ViewStates.Visible)
             _queueOverlay.RefreshQueue();
+
+        UpdatePlaybackProgress(posMs, durMs);
+        _waveformView.SetProgressState(posMs, durMs, isPlaying);
 
         if (cur is null)
         {
@@ -1817,6 +1835,10 @@ public sealed class MainActivity : AppCompatActivity
             _fpArtist.Text = string.Empty;
             _fpBadgesRow.RemoveAllViews();
             _artworkCarousel.SetVideoMode(false);
+            _fpBtnDownload.Visibility = ViewStates.Gone;
+            _fpBtnFav.Enabled = false;
+            _fpFavIcon.SetImageResource(Resource.Drawable.ic_heart_outline);
+            _fpFavIcon.SetColorFilter(ObsidianColors.TextPrimary, PorterDuff.Mode.SrcIn);
             return;
         }
 
@@ -1824,7 +1846,8 @@ public sealed class MainActivity : AppCompatActivity
         bool showVideo = hasVideo && _userVideoEnabled;
         _artworkCarousel.SetVideoMode(showVideo);
 
-        string dlText = _svc.Navidrome.IsTrackDownloading(cur.Id)
+        bool isDownloading = _svc.Navidrome.IsTrackDownloading(cur.Id);
+        string dlText = isDownloading
             ? "⬇ Качается..."
             : (cur.IsDownloadedLocally ? "✓ Офлайн" : "Direct Stream");
 
@@ -1836,6 +1859,8 @@ public sealed class MainActivity : AppCompatActivity
         _fpTitle.Text = cur.Title;
         _fpArtist.Text = string.IsNullOrWhiteSpace(cur.Album) ? cur.Artist : $"{cur.Artist} — {cur.Album}";
 
+        _fpBtnFav.Enabled = true;
+        _fpBtnFav.ContentDescription = cur.IsFavorite ? "Убрать из понравившихся" : "Добавить в понравившиеся";
         _fpFavIcon.SetImageResource(cur.IsFavorite ? Resource.Drawable.ic_heart_filled : Resource.Drawable.ic_heart_outline);
         _fpFavIcon.SetColorFilter(cur.IsFavorite ? ObsidianColors.HeartRose : ObsidianColors.TextPrimary, PorterDuff.Mode.SrcIn);
 
@@ -1859,7 +1884,8 @@ public sealed class MainActivity : AppCompatActivity
         _fpBtnPip.Visibility = hasVideo ? ViewStates.Visible : ViewStates.Gone;
 
         _fpBtnDownload.Visibility = sec == MediaSection.Navidrome ? ViewStates.Visible : ViewStates.Gone;
-        _fpBtnDownload.Text = cur.IsDownloadedLocally ? "✓ В памяти" : "⬇ Скачать";
+        _fpBtnDownload.Enabled = !isDownloading;
+        _fpBtnDownload.Text = isDownloading ? "⬇ Качается..." : cur.IsDownloadedLocally ? "✓ В памяти" : "⬇ Скачать";
         StylePillButton(_fpBtnDownload, cur.IsDownloadedLocally, accent);
 
         _fpBtnRg.Text = _svc.Playback.IsReplayGainEnabled ? "RG ON" : "RG OFF";
@@ -1868,11 +1894,6 @@ public sealed class MainActivity : AppCompatActivity
         _fpBtnVideoToggle.Visibility = hasVideo ? ViewStates.Visible : ViewStates.Gone;
         _fpBtnVideoToggle.Text = _userVideoEnabled ? "Только звук" : "Показать видео";
         StylePillButton(_fpBtnVideoToggle, !_userVideoEnabled, accent);
-
-        _lblTimeCurrent.Text = FormatDuration(TimeSpan.FromMilliseconds(posMs));
-        _lblTimeTotal.Text = FormatDuration(TimeSpan.FromMilliseconds(durMs));
-        _waveformView.SetProgressState(posMs, durMs, isPlaying);
-        UpdateMiniProgressBar(posMs, durMs);
     }
 
     private void RebuildFullPlayerBadges(TrackDescriptor cur, string dlText, Color accent)
@@ -1906,12 +1927,11 @@ public sealed class MainActivity : AppCompatActivity
     private void UpdateMiniProgressBar(long posMs, long durMs)
     {
         int trackW = Math.Max(0, _miniPlayerCard.Width - Dp(20));
-        if (trackW <= 0 || durMs <= 0) return;
-        float frac = Math.Clamp((float)posMs / durMs, 0f, 1f);
+        float frac = durMs > 0 ? Math.Clamp((float)posMs / durMs, 0f, 1f) : 0f;
         if (_miniProgressFill.LayoutParameters is FrameLayout.LayoutParams lp)
         {
             int targetW = (int)MathF.Round(trackW * frac);
-            if (Math.Abs(lp.Width - targetW) >= 2)
+            if (lp.Width != targetW)
             {
                 lp.Width = targetW;
                 _miniProgressFill.LayoutParameters = lp;
@@ -1919,20 +1939,51 @@ public sealed class MainActivity : AppCompatActivity
         }
     }
 
-    private void ScheduleMiniProgressTick()
+    private void SchedulePlaybackProgressTick()
     {
-        if (_miniProgressTick is null) return;
-        _uiHandler.RemoveCallbacks(_miniProgressTick);
-        if (_svc.Playback.GetLiveProgress().IsPlaying)
-            _uiHandler.PostDelayed(_miniProgressTick, 450L);
+        if (_playbackProgressTick is null)
+        {
+            return;
+        }
+
+        _uiHandler.RemoveCallbacks(_playbackProgressTick);
+        if (ShouldTickPlaybackProgress(_svc.Playback.GetLiveProgress().IsPlaying))
+        {
+            _uiHandler.PostDelayed(_playbackProgressTick, PLAYBACK_PROGRESS_INTERVAL_MS);
+        }
     }
 
-    private void OnMiniProgressTick()
+    private bool ShouldTickPlaybackProgress(bool isPlaying) =>
+        _isStarted && _svc.Playback.CurrentTrack is not null && (_isFullPlayerExpanded || isPlaying);
+
+    private void OnPlaybackProgressTick()
     {
-        var (posMs, durMs, isPlaying) = _svc.Playback.GetLiveProgress();
-        UpdateMiniProgressBar(posMs, durMs);
-        if (isPlaying)
-            _uiHandler.PostDelayed(_miniProgressTick!, 450L);
+        (long posMs, long durMs, bool isPlaying) = _svc.Playback.GetLiveProgress();
+        UpdatePlaybackProgress(posMs, durMs);
+        if (ShouldTickPlaybackProgress(isPlaying))
+        {
+            _uiHandler.PostDelayed(_playbackProgressTick!, PLAYBACK_PROGRESS_INTERVAL_MS);
+        }
+    }
+
+    private void UpdatePlaybackProgress(long positionMs, long durationMs)
+    {
+        if (_scrubBubble.Visibility != ViewStates.Visible)
+        {
+            string elapsed = FormatDuration(TimeSpan.FromMilliseconds(positionMs));
+            if (_lblTimeCurrent.Text != elapsed)
+            {
+                _lblTimeCurrent.Text = elapsed;
+            }
+        }
+
+        string total = FormatDuration(TimeSpan.FromMilliseconds(durationMs));
+        if (_lblTimeTotal.Text != total)
+        {
+            _lblTimeTotal.Text = total;
+        }
+
+        UpdateMiniProgressBar(positionMs, durationMs);
     }
 
     private void UpdateVideoSurfaceVisibility()
@@ -2003,7 +2054,6 @@ public sealed class MainActivity : AppCompatActivity
                 {
                     RefreshAllUi(false);
                     _settingsView.RefreshState();
-                    ShowToast("Navidrome синхронизирован ✓");
                 });
             }
             catch (Exception ex)
@@ -2105,6 +2155,18 @@ public sealed class MainActivity : AppCompatActivity
     {
         if (track.Section == MediaSection.Navidrome)
         {
+            if (!_svc.Navidrome.IsConfigured)
+            {
+                ShowNavidromeServerDialog();
+                return;
+            }
+
+            if (_svc.Navidrome.IsTrackDownloading(track.Id))
+            {
+                ShowToast($"Трек уже скачивается: {track.Title}");
+                return;
+            }
+
             bool force = track.IsDownloadedLocally;
             ShowToast($"⬇ Скачивание: {track.Title}");
             _ = Task.Run(async () =>
@@ -2115,8 +2177,8 @@ public sealed class MainActivity : AppCompatActivity
                 }
                 catch (Exception ex)
                 {
-                    ExonLog.Error("Navidrome", $"Ошибка загрузки трека {track.Title}: {ex.Message}", ex);
-                    RunOnUiThread(() => ShowToast($"Ошибка загрузки: {ex.Message}"));
+                    ExonLog.Error("Navidrome", $"Offline download failed for track {track.Id} ({track.Title}).", ex);
+                    RunOnUiThread(() => ShowToast($"Не удалось скачать «{track.Title}». Подробности в журнале ошибок."));
                 }
             });
             return;
@@ -2139,7 +2201,7 @@ public sealed class MainActivity : AppCompatActivity
             return;
         }
 
-        int missing = tracks.Count(t => !t.IsDownloadedLocally);
+        int missing = tracks.Count(t => !System.IO.File.Exists(t.LocalFilePath));
         string[] choices = missing > 0
             ? new[]
             {

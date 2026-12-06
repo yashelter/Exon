@@ -71,6 +71,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     private bool _disableAudioOffloadFallback;
 
     public event Action? StateChanged;
+    public event Action? FavoriteChanged;
     public event Action<TrackDescriptor?, TrackAudioProfile?>? CurrentTrackChanged;
     public event Action<string>? PlaybackErrorOccurred;
 
@@ -189,17 +190,21 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
     public (long PositionMs, long DurationMs, bool IsPlaying) GetLiveProgress()
     {
-        if (Looper.MyLooper() != Looper.MainLooper)
+        TrackDescriptor? track = _currentTrack;
+        if (track is null)
         {
-            long fallbackDur = (long)(_currentTrack?.Duration.TotalMilliseconds ?? 1);
-            return (0L, Math.Max(1L, fallbackDur), false);
+            return (0L, 0L, false);
         }
 
-        long rawDur = _player.Duration;
-        long trackDur = (long)(_currentTrack?.Duration.TotalMilliseconds ?? 1);
-        long dur = rawDur > 0 ? rawDur : Math.Max(1L, trackDur);
-        long pos = Math.Max(0L, _player.CurrentPosition);
-        return (Math.Min(pos, dur), dur, _player.IsPlaying);
+        long trackDuration = (long)track.Duration.TotalMilliseconds;
+        if (Looper.MyLooper() != Looper.MainLooper)
+        {
+            return (0L, Math.Max(0L, trackDuration), false);
+        }
+
+        long playerDuration = _player.Duration;
+        long duration = playerDuration > 0 ? playerDuration : Math.Max(0L, trackDuration);
+        return (Math.Max(0L, _player.CurrentPosition), duration, _player.IsPlaying);
     }
 
     public void SwitchSection(MediaSection targetSection)
@@ -496,17 +501,29 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         return startedPlayback;
     }
 
-    public void RefreshTrackInActiveQueue(TrackDescriptor updatedTrack)
+    public void RefreshTrackInActiveQueue(string trackId)
     {
         RunOnMainLooper(() =>
         {
+            TrackDescriptor? updatedTrack = _db.GetTrackById(trackId);
+            if (updatedTrack is null)
+            {
+                return;
+            }
+
             for (int i = 0; i < _activeQueue.Count; i++)
             {
-                if (_activeQueue[i].Id == updatedTrack.Id)
+                if (_activeQueue[i].Id == trackId)
+                {
                     _activeQueue[i] = updatedTrack;
+                }
             }
-            if (_currentTrack?.Id == updatedTrack.Id)
+
+            if (_currentTrack?.Id == trackId)
+            {
                 _currentTrack = updatedTrack;
+            }
+
             StateChanged?.Invoke();
         });
     }
@@ -610,6 +627,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             {
                 _db.UpdateYouTubeProgress(_currentTrack.Id, target, _player.Duration, _playbackSpeed);
             }
+            StateChanged?.Invoke();
         });
     }
 
@@ -661,25 +679,32 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         });
     }
 
-    public Task ToggleCurrentFavoriteAsync()
+    public Task ToggleCurrentFavoriteAsync(CancellationToken ct = default)
     {
-        var cur = _currentTrack;
-        return cur is null ? Task.CompletedTask : ToggleFavoriteForTrackAsync(cur);
+        TrackDescriptor? track = _currentTrack;
+        return track is null ? Task.CompletedTask : ToggleFavoriteForTrackAsync(track, ct);
     }
 
-    public async Task ToggleFavoriteForTrackAsync(TrackDescriptor track)
+    public async Task ToggleFavoriteForTrackAsync(TrackDescriptor track, CancellationToken ct = default)
     {
-        bool nextFav = !track.IsFavorite;
+        ct.ThrowIfCancellationRequested();
+        bool isFavorite;
         try
         {
-            if (track.Section == MediaSection.Navidrome)
-                await _navidromeSync.ToggleFavoriteAsync(track).ConfigureAwait(false);
-            else
-                _db.SetTrackFavorite(track.Id, nextFav);
+            TrackDescriptor? storedTrack = _db.GetTrackById(track.Id);
+            if (storedTrack is null)
+            {
+                return;
+            }
+
+            isFavorite = !storedTrack.IsFavorite;
+            _db.SetTrackFavorite(track.Id, isFavorite);
         }
         catch (Exception ex)
         {
-            Log.Warn("ExonPlayback", $"Favorite sync deferred: {ex.Message}");
+            ExonLog.Error("Playback", $"Could not save favorite for track {track.Id}.", ex);
+            RunOnMainLooper(() => PlaybackErrorOccurred?.Invoke("Не удалось сохранить отметку «Нравится»."));
+            return;
         }
 
         RunOnMainLooper(() =>
@@ -687,16 +712,31 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             for (int i = 0; i < _activeQueue.Count; i++)
             {
                 if (_activeQueue[i].Id == track.Id)
-                    _activeQueue[i] = _activeQueue[i] with { IsFavorite = nextFav };
+                {
+                    _activeQueue[i] = _activeQueue[i] with { IsFavorite = isFavorite };
+                }
             }
 
             if (_currentTrack?.Id == track.Id)
             {
-                _currentTrack = _currentTrack with { IsFavorite = nextFav };
+                _currentTrack = _currentTrack with { IsFavorite = isFavorite };
             }
 
             StateChanged?.Invoke();
+            FavoriteChanged?.Invoke();
         });
+
+        if (track.Section == MediaSection.Navidrome)
+        {
+            try
+            {
+                await _navidromeSync.SyncFavoriteAsync(track.ExternalId, isFavorite, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                ExonLog.Error("Playback", $"Could not queue favorite sync for track {track.Id}.", ex);
+            }
+        }
     }
 
     /// <summary>
