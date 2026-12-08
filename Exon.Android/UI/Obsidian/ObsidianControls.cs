@@ -7,7 +7,6 @@ using Android.OS;
 using Android.Util;
 using Android.Views;
 using Android.Widget;
-using AndroidX.Media3.UI;
 using Exon.Core.Domain;
 
 namespace Exon.Android.UI.Obsidian;
@@ -86,6 +85,7 @@ public sealed class SlidingTabStripView : FrameLayout
     private int _padPx;
 
     public event Action<int>? TabTapped;
+    public event Action? DragScrubStarted;
     public event Action<float>? DragScrubDelta;
     public event Action<float>? DragScrubEnded;
 
@@ -198,11 +198,26 @@ public sealed class SlidingTabStripView : FrameLayout
                 {
                     _isDragging = true;
                     _lastX = ev.GetX();
+                    DragScrubStarted?.Invoke();
                     return true;
                 }
                 return false;
+
+            case MotionEventActions.Up:
+            case MotionEventActions.Cancel:
+                _vt?.Recycle();
+                _vt = null;
+                _isDragging = false;
+                return false;
         }
         return false;
+    }
+
+    protected override void OnDetachedFromWindow()
+    {
+        _vt?.Recycle();
+        _vt = null;
+        base.OnDetachedFromWindow();
     }
 
     public override bool OnTouchEvent(MotionEvent? e)
@@ -238,7 +253,7 @@ public sealed class SlidingTabStripView : FrameLayout
         return base.OnTouchEvent(e);
     }
 
-    private int Dp(float v) => (int)MathF.Round(v * _density);
+    private int Dp(float v) => ObsidianUiFactory.Dp(_density, v);
 }
 
 /// <summary>
@@ -317,9 +332,13 @@ public sealed class ObsidianTabPagerLayout : FrameLayout
     {
         if (_pages.Count == 0 || Width <= 0) return;
         float maxPage = _pages.Count - 1;
-        float next = _pageSpring.Value - (dxPx / Width);
-        if (next < 0f) next *= 0.65f;
-        if (next > maxPage) next = maxPage + (next - maxPage) * 0.65f;
+        float cur = _pageSpring.Value;
+        float delta = -(dxPx / Width);
+        if ((cur <= 0f && delta < 0f) || (cur >= maxPage && delta > 0f))
+        {
+            delta *= 0.45f;
+        }
+        float next = cur + delta;
         _pageSpring.DragTo(Math.Clamp(next, -0.45f, maxPage + 0.45f));
     }
 
@@ -427,6 +446,13 @@ public sealed class ObsidianTabPagerLayout : FrameLayout
         return base.OnTouchEvent(e);
     }
 
+    protected override void OnDetachedFromWindow()
+    {
+        _vt?.Recycle();
+        _vt = null;
+        base.OnDetachedFromWindow();
+    }
+
     private void FinishDragWithVelocity(float vxPxPerSec)
     {
         if (_pages.Count == 0) return;
@@ -477,7 +503,7 @@ public sealed class ObsidianTabPagerLayout : FrameLayout
         }
     }
 
-    private int Dp(float v) => (int)MathF.Round(v * _density);
+    private int Dp(float v) => ObsidianUiFactory.Dp(_density, v);
 }
 
 /// <summary>
@@ -495,10 +521,12 @@ public sealed class ObsidianBottomNavBar : FrameLayout
     private readonly float _density;
     private readonly SpringFloat _gliderSpring;
     private readonly View _glider;
+    private readonly GradientDrawable _gliderDrawable;
     private readonly ImageView[] _icons = new ImageView[3];
     private readonly TextView[] _labels = new TextView[3];
     private readonly View _settingsErrorDot;
     private int _activeTab;
+    private int _lastPreviewTab = -1;
 
     private float _downRawX;
     private float _startPos;
@@ -512,9 +540,10 @@ public sealed class ObsidianBottomNavBar : FrameLayout
         _gliderSpring = driver.Create(0f, stiffness: 340f, damping: 29f, _ => UpdateGliderPosition());
 
         _glider = new View(context);
-        _glider.Background = ObsidianColors.RoundedRect(
+        _gliderDrawable = ObsidianColors.RoundedRect(
             ObsidianColors.WithAlpha(ObsidianColors.AccentNavidrome, 54),
             Dp(14));
+        _glider.Background = _gliderDrawable;
         AddView(_glider, new LayoutParams(Dp(56), Dp(28)) { TopMargin = Dp(4) });
 
         var row = new LinearLayout(context) { Orientation = Orientation.Horizontal };
@@ -532,7 +561,10 @@ public sealed class ObsidianBottomNavBar : FrameLayout
             var col = new LinearLayout(context)
             {
                 Orientation = Orientation.Vertical,
-                Clickable = true
+                Clickable = true,
+                Focusable = true,
+                ContentDescription = item.title,
+                Background = ObsidianUiFactory.WithRipple(null)
             };
             col.SetGravity(GravityFlags.CenterHorizontal);
             col.SetPadding(0, Dp(4), 0, Dp(4));
@@ -588,9 +620,10 @@ public sealed class ObsidianBottomNavBar : FrameLayout
     public void SetActiveTab(int tabIndex, bool animate = true)
     {
         _activeTab = Math.Clamp(tabIndex, 0, 2);
+        _lastPreviewTab = _activeTab;
         Color accent = AccentForTab(_activeTab);
 
-        _glider.Background = ObsidianColors.RoundedRect(ObsidianColors.WithAlpha(accent, 52), Dp(14));
+        _gliderDrawable.SetColor(ObsidianColors.WithAlpha(accent, 52));
         for (int i = 0; i < 3; i++)
         {
             bool active = i == _activeTab;
@@ -652,8 +685,11 @@ public sealed class ObsidianBottomNavBar : FrameLayout
                     float val = Math.Clamp(_startPos + (e.RawX - _downRawX) / colW, 0f, 2f);
                     _gliderSpring.DragTo(val);
                     int previewIdx = Math.Clamp((int)MathF.Round(val), 0, 2);
-                    Color accent = AccentForTab(previewIdx);
-                    _glider.Background = ObsidianColors.RoundedRect(ObsidianColors.WithAlpha(accent, 52), Dp(14));
+                    if (previewIdx != _lastPreviewTab)
+                    {
+                        _lastPreviewTab = previewIdx;
+                        _gliderDrawable.SetColor(ObsidianColors.WithAlpha(AccentForTab(previewIdx), 52));
+                    }
                 }
                 return true;
 
@@ -678,7 +714,7 @@ public sealed class ObsidianBottomNavBar : FrameLayout
         _ => AccentSettings
     };
 
-    private int Dp(float v) => (int)MathF.Round(v * _density);
+    private int Dp(float v) => ObsidianUiFactory.Dp(_density, v);
 }
 
 /// <summary>
@@ -787,6 +823,12 @@ public sealed class EqualizerBarsView : View
         UpdateSchedule();
     }
 
+    protected override void OnVisibilityChanged(View changedView, ViewStates visibility)
+    {
+        base.OnVisibilityChanged(changedView, visibility);
+        UpdateSchedule();
+    }
+
     protected override void OnDetachedFromWindow()
     {
         _handler.RemoveCallbacks(_tick);
@@ -817,7 +859,6 @@ public sealed class EqualizerBarsView : View
 /// - Horizontal drag tracks prev / current / next album covers with scale, subtle tilt, and opacity
 /// - Vertical drag down forwards seamlessly to the Full Player collapse sheet
 /// - Double-tap triggers Play/Pause with center icon burst; Long-press toggles Favorite with heart burst
-/// - Center card hosts both high-res cover art and ExoPlayer PlayerView for YouTube videos.
 /// </summary>
 public sealed class ArtworkCarouselView : FrameLayout
 {
@@ -834,12 +875,13 @@ public sealed class ArtworkCarouselView : FrameLayout
     public ImageView PrevCoverImage { get; }
     public ImageView CurrentCoverImage { get; }
     public ImageView NextCoverImage { get; }
-    public PlayerView VideoPlayerView { get; }
 
     public event Action? SwipeNextRequested;
     public event Action? SwipePreviousRequested;
     public event Action? DoubleTapRequested;
     public event Action? LongPressRequested;
+    public Func<bool>? CanSwipeNext { get; set; }
+    public Func<bool>? CanSwipePrevious { get; set; }
 
     // Vertical sheet drag hooks using SCREEN-SPACE RawY (zero feedback jitter while sheet translates!)
     public Action? VerticalDragStarted;
@@ -861,7 +903,7 @@ public sealed class ArtworkCarouselView : FrameLayout
     private readonly Handler _handler = new(Looper.MainLooper!);
     private readonly Action _longPressAction;
 
-    public ArtworkCarouselView(Context context, SpringDriver driver, AndroidX.Media3.ExoPlayer.IExoPlayer player)
+    public ArtworkCarouselView(Context context, SpringDriver driver)
         : base(context)
     {
         _density = context.Resources?.DisplayMetrics?.Density ?? 2.75f;
@@ -873,14 +915,6 @@ public sealed class ArtworkCarouselView : FrameLayout
         (_prevCard, PrevCoverImage) = CreateArtCard(context);
         (_currCard, CurrentCoverImage) = CreateArtCard(context);
         (_nextCard, NextCoverImage) = CreateArtCard(context);
-
-        VideoPlayerView = new PlayerView(context)
-        {
-            UseController = false,
-            Player = player,
-            Visibility = ViewStates.Gone
-        };
-        _currCard.AddView(VideoPlayerView, new LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
         AddView(_prevCard, new LayoutParams(Dp(260), Dp(260), GravityFlags.Center));
         AddView(_nextCard, new LayoutParams(Dp(260), Dp(260), GravityFlags.Center));
@@ -907,13 +941,6 @@ public sealed class ArtworkCarouselView : FrameLayout
         Clickable = true;
     }
 
-    public void SetVideoMode(bool showVideo)
-    {
-        VideoPlayerView.Visibility = showVideo ? ViewStates.Visible : ViewStates.Gone;
-        CurrentCoverImage.Visibility = showVideo ? ViewStates.Gone : ViewStates.Visible;
-        UpdateCardSizes();
-    }
-
     public void AnimateTrackTransition(int direction)
     {
         // direction: +1 = moved to next track, -1 = moved to prev track
@@ -923,6 +950,10 @@ public sealed class ArtworkCarouselView : FrameLayout
 
     public void ShowBurstFeedback(int drawableRes, Color tint)
     {
+        ViewPropertyAnimator? prev = _burstBadge.Animate();
+        prev?.SetListener(null);
+        prev?.Cancel();
+
         _burstIcon.SetImageResource(drawableRes);
         _burstIcon.SetColorFilter(tint, PorterDuff.Mode.SrcIn);
         _burstBadge.Visibility = ViewStates.Visible;
@@ -946,6 +977,15 @@ public sealed class ArtworkCarouselView : FrameLayout
             .Start();
     }
 
+    protected override void OnDetachedFromWindow()
+    {
+        _handler.RemoveCallbacks(_longPressAction);
+        ViewPropertyAnimator? anim = _burstBadge.Animate();
+        anim?.SetListener(null);
+        anim?.Cancel();
+        base.OnDetachedFromWindow();
+    }
+
     protected override void OnSizeChanged(int w, int h, int oldw, int oldh)
     {
         base.OnSizeChanged(w, h, oldw, oldh);
@@ -957,12 +997,7 @@ public sealed class ArtworkCarouselView : FrameLayout
         if (Width <= 0 || Height <= 0) return;
 
         int maxSquare = Math.Clamp(Math.Min(Width - Dp(44), Height - Dp(12)), Dp(160), Dp(310));
-        bool video = VideoPlayerView.Visibility == ViewStates.Visible;
-
-        int currW = video ? Math.Max(Dp(220), Width - Dp(12)) : maxSquare;
-        int currH = video ? Math.Min(Height - Dp(8), (int)(currW * 9f / 16f)) : maxSquare;
-
-        ResizeCard(_currCard, currW, currH);
+        ResizeCard(_currCard, maxSquare, maxSquare);
         ResizeCard(_prevCard, maxSquare, maxSquare);
         ResizeCard(_nextCard, maxSquare, maxSquare);
         ApplyCardTransforms(_dragSpring.Value);
@@ -1020,14 +1055,18 @@ public sealed class ArtworkCarouselView : FrameLayout
                 return true;
 
             case MotionEventActions.Move:
-                float dtSec = Math.Clamp((nowMs - _prevEventMs) / 1000f, 0.004f, 0.08f);
-                float instVx = (e.RawX - _prevRawX) / dtSec;
-                float instVy = (e.RawY - _prevRawY) / dtSec;
-                _emaVx = (_emaVx * 0.55f) + (instVx * 0.45f);
-                _emaVy = (_emaVy * 0.55f) + (instVy * 0.45f);
-                _prevRawX = e.RawX;
-                _prevRawY = e.RawY;
-                _prevEventMs = nowMs;
+                long dtMs = nowMs - _prevEventMs;
+                if (dtMs >= 2)
+                {
+                    float dtSec = Math.Clamp(dtMs / 1000f, 0.004f, 0.08f);
+                    float instVx = (e.RawX - _prevRawX) / dtSec;
+                    float instVy = (e.RawY - _prevRawY) / dtSec;
+                    _emaVx = (_emaVx * 0.55f) + (instVx * 0.45f);
+                    _emaVy = (_emaVy * 0.55f) + (instVy * 0.45f);
+                    _prevRawX = e.RawX;
+                    _prevRawY = e.RawY;
+                    _prevEventMs = nowMs;
+                }
 
                 float dx = e.RawX - _downRawX;
                 float dy = e.RawY - _downRawY;
@@ -1070,13 +1109,13 @@ public sealed class ArtworkCarouselView : FrameLayout
                 {
                     float v = _dragSpring.Value;
                     float velThresh = 460f * _density;
-                    if (v < -0.32f || _emaVx < -velThresh)
+                    if ((v < -0.32f || _emaVx < -velThresh) && (CanSwipeNext?.Invoke() ?? true))
                     {
                         _dragSpring.SetImmediate(v + 1f);
                         SwipeNextRequested?.Invoke();
                         _dragSpring.AnimateTo(0f, _emaVx / MathF.Max(Dp(220), Width));
                     }
-                    else if (v > 0.32f || _emaVx > velThresh)
+                    else if ((v > 0.32f || _emaVx > velThresh) && (CanSwipePrevious?.Invoke() ?? true))
                     {
                         _dragSpring.SetImmediate(v - 1f);
                         SwipePreviousRequested?.Invoke();
@@ -1130,7 +1169,7 @@ public sealed class ArtworkCarouselView : FrameLayout
         return (card, iv);
     }
 
-    private int Dp(float v) => (int)MathF.Round(v * _density);
+    private int Dp(float v) => ObsidianUiFactory.Dp(_density, v);
 }
 
 /// <summary>
@@ -1202,17 +1241,24 @@ public sealed class FullPlayerSheetContainer : FrameLayout
                 return true;
 
             case MotionEventActions.Move:
-                float dtSec = Math.Clamp((e.EventTime - _prevTimeMs) / 1000f, 0.004f, 0.08f);
-                float instVy = (e.RawY - _prevRawY) / dtSec;
-                _emaVy = (_emaVy * 0.55f) + (instVy * 0.45f);
-                _prevRawY = e.RawY;
-                _prevTimeMs = e.EventTime;
+                long dtMs = e.EventTime - _prevTimeMs;
+                if (dtMs >= 2)
+                {
+                    float dtSec = Math.Clamp(dtMs / 1000f, 0.004f, 0.08f);
+                    float instVy = (e.RawY - _prevRawY) / dtSec;
+                    _emaVy = (_emaVy * 0.55f) + (instVy * 0.45f);
+                    _prevRawY = e.RawY;
+                    _prevTimeMs = e.EventTime;
+                }
 
                 if (!_dragging && MathF.Abs(e.RawY - _downRawY) > _touchSlop)
                 {
                     _dragging = true;
                     _downRawY = e.RawY;
+                    _prevRawY = e.RawY;
+                    _prevTimeMs = e.EventTime;
                     DragStarted?.Invoke();
+                    return true;
                 }
 
                 if (_dragging)

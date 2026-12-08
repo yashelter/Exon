@@ -58,9 +58,15 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     private IListenableFuture? _mediaControllerFuture;
 
     private readonly List<TrackDescriptor> _activeQueue = new();
+    private readonly SemaphoreSlim _persistSync = new(1, 1);
+    private List<TrackDescriptor>? _sourcePool;
     private MediaSection _activeSection = MediaSection.Navidrome;
     private TrackDescriptor? _currentTrack;
-    private long _trackStartedRealtimeMs;
+    private int _currentQueueIndex = -1;
+    private long _accumulatedPlayMs;
+    private long _playSegmentStartRealtimeMs;
+    private int _queueGeneration;
+    private int _consecutiveErrors;
     private bool _pendingManualSelectionFlag;
     private bool _isSmartOrderEnabled = true;
     private float _playbackSpeed = 1.0f;
@@ -204,7 +210,35 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
         long playerDuration = _player.Duration;
         long duration = playerDuration > 0 ? playerDuration : Math.Max(0L, trackDuration);
-        return (Math.Max(0L, _player.CurrentPosition), duration, _player.IsPlaying);
+        bool playing = _player.PlayWhenReady && _player.PlaybackState != Media3PlayerStateIdle && _player.PlaybackState != 4;
+        return (Math.Max(0L, _player.CurrentPosition), duration, playing);
+    }
+
+    public bool CanSkipNext()
+    {
+        if (_activeQueue.Count == 0)
+            return false;
+        if (Looper.MyLooper() == Looper.MainLooper && _player.HasNextMediaItem)
+            return true;
+        int idx = GetCurrentQueueIndex();
+        if (idx >= 0 && idx + 1 < _activeQueue.Count)
+            return true;
+        return _repeatMode == RepeatMode.All && _activeQueue.Count > 1;
+    }
+
+    public bool CanSkipPrevious()
+    {
+        if (_activeQueue.Count == 0)
+            return false;
+        int idx = GetCurrentQueueIndex();
+        return idx > 0 || (_repeatMode == RepeatMode.All && _activeQueue.Count > 1);
+    }
+
+    public bool WillSkipPreviousChangeTrack()
+    {
+        if (Looper.MyLooper() == Looper.MainLooper && _player.CurrentPosition > 4_000)
+            return false;
+        return CanSkipPrevious();
     }
 
     public void SwitchSection(MediaSection targetSection)
@@ -251,13 +285,24 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             _activeSection = section;
             _isSmartOrderEnabled = enableSmartOrder;
             _pendingManualSelectionFlag = true;
+            _queueGeneration++;
 
             int safeIndex = Math.Clamp(startIndex, 0, pool.Count - 1);
             var anchor = pool[safeIndex];
 
+            if (outgoingTrack is not null && outgoingTrack.Id != anchor.Id)
+            {
+                RecordOutgoingTrackOutcome(outgoingTrack, wasNaturalCompletion: false, isManualSelection: true);
+            }
+
+            _currentTrack = null;
+            _currentQueueIndex = -1;
             _activeQueue.Clear();
             if (enableSmartOrder)
             {
+                var candidatePool = pool.Count <= 1 ? _db.GetTracks(section) : pool;
+                _sourcePool = pool.Count <= 1 ? null : new List<TrackDescriptor>(pool);
+
                 var profiles = _db.GetProfilesForSection(section);
                 var affinities = _db.GetAllAffinities();
                 profiles.TryGetValue(anchor.Id, out var anchorProf);
@@ -265,9 +310,6 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 if (wasSmartAndPlaying && outgoingTrack is not null && outgoingTrack.Id != anchor.Id)
                 {
                     profiles.TryGetValue(outgoingTrack.Id, out var prevProf);
-                    // Previous track is completed cleanly; newly chosen track gets dominant anchor priority
-                    int newPlays = _db.RecordListenOutcome(outgoingTrack, ListenEventType.CompletedPlay, 1.0f);
-                    UpdateQueueTrackPlayCount(outgoingTrack.Id, newPlays);
                     _smartSelector.SeedFromManualPick(anchor, anchorProf, outgoingTrack, prevProf);
                 }
                 else
@@ -277,15 +319,16 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
                 _activeQueue.Add(anchor);
                 var orderedNext = _smartSelector.SelectNextTracks(
-                    pool,
+                    candidatePool,
                     profiles,
                     affinities,
                     anchor,
-                    count: Math.Min(35, Math.Max(0, pool.Count - 1)));
+                    count: Math.Min(35, Math.Max(0, candidatePool.Count - 1)));
                 _activeQueue.AddRange(orderedNext);
             }
             else
             {
+                _sourcePool = null;
                 for (int i = safeIndex; i < pool.Count; i++)
                     _activeQueue.Add(pool[i]);
                 for (int i = 0; i < safeIndex; i++)
@@ -320,11 +363,22 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     public int GetCurrentQueueIndex()
     {
         if (_activeQueue.Count == 0) return -1;
-        int idx = _currentTrack is not null ? _activeQueue.FindIndex(t => t.Id == _currentTrack.Id) : -1;
-        if (idx >= 0) return idx;
         if (Looper.MyLooper() == Looper.MainLooper)
-            return Math.Clamp(_player.CurrentMediaItemIndex, 0, _activeQueue.Count - 1);
-        return 0;
+        {
+            int pIdx = _player.CurrentMediaItemIndex;
+            if (pIdx >= 0 && pIdx < _activeQueue.Count && (_currentTrack is null || _activeQueue[pIdx].Id == _currentTrack.Id))
+            {
+                _currentQueueIndex = pIdx;
+                return pIdx;
+            }
+        }
+        if (_currentQueueIndex >= 0 && _currentQueueIndex < _activeQueue.Count &&
+            (_currentTrack is null || _activeQueue[_currentQueueIndex].Id == _currentTrack.Id))
+        {
+            return _currentQueueIndex;
+        }
+        int idx = _currentTrack is not null ? _activeQueue.FindIndex(t => t.Id == _currentTrack.Id) : 0;
+        return idx >= 0 ? idx : 0;
     }
 
     public void JumpToQueueIndex(int index)
@@ -336,22 +390,13 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
             var target = _activeQueue[index];
             var outgoing = _currentTrack;
+            int curIdx = GetCurrentQueueIndex();
 
             if (_activeSection == MediaSection.YouTube && outgoing is not null)
             {
                 long outPos = Math.Max(0L, _player.CurrentPosition);
                 long outDur = Math.Max(_player.Duration, (long)outgoing.Duration.TotalMilliseconds);
                 _db.UpdateYouTubeProgress(outgoing.Id, outPos, outDur, _playbackSpeed);
-            }
-
-            if (_isSmartOrderEnabled && outgoing is not null && outgoing.Id != target.Id)
-            {
-                var profiles = _db.GetProfilesForSection(_activeSection);
-                profiles.TryGetValue(outgoing.Id, out var prevProf);
-                profiles.TryGetValue(target.Id, out var targetProf);
-                int newPlays = _db.RecordListenOutcome(outgoing, ListenEventType.CompletedPlay, 1.0f);
-                UpdateQueueTrackPlayCount(outgoing.Id, newPlays);
-                _smartSelector.SeedFromManualPick(target, targetProf, outgoing, prevProf);
             }
 
             long resumePosMs = 0L;
@@ -367,18 +412,14 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 }
             }
 
-            _pendingManualSelectionFlag = true;
-            _currentTrack = target;
+            if (index != curIdx)
+                _pendingManualSelectionFlag = true;
+
             _player.SeekTo(index, resumePosMs);
             _player.PlayWhenReady = true;
             if (_player.PlaybackState == Media3PlayerStateIdle)
                 _player.Prepare();
             _player.Play();
-
-            if (_isSmartOrderEnabled)
-            {
-                RerankUpcomingSmartItems();
-            }
 
             PersistCurrentSectionState();
             StateChanged?.Invoke();
@@ -402,7 +443,10 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 ? Math.Clamp(GetCurrentQueueIndex() + 1, 0, _activeQueue.Count)
                 : _activeQueue.Count;
 
+            _queueGeneration++;
             _activeQueue.Insert(insertIdx, track);
+            if (insertIdx <= _currentQueueIndex)
+                _currentQueueIndex++;
             _player.AddMediaSource(insertIdx, BuildMediaSource(track));
             _smartSelector.RecordCustomInfluence(
                 playNext ? "+ Следующим" : "+ В очередь",
@@ -425,6 +469,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             int curIdx = GetCurrentQueueIndex();
             bool removingCurrent = index == curIdx;
 
+            _queueGeneration++;
             _activeQueue.RemoveAt(index);
             if (index < _player.MediaItemCount)
                 _player.RemoveMediaItem(index);
@@ -432,14 +477,22 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             if (_activeQueue.Count == 0)
             {
                 _currentTrack = null;
+                _currentQueueIndex = -1;
+                ResetCurrentTrackPlayTimer(false);
                 _player.Stop();
                 CurrentTrackChanged?.Invoke(null, null);
             }
             else if (removingCurrent)
             {
                 int nextIdx = Math.Clamp(_player.CurrentMediaItemIndex, 0, _activeQueue.Count - 1);
+                _currentQueueIndex = nextIdx;
                 _currentTrack = _activeQueue[nextIdx];
+                ResetCurrentTrackPlayTimer(_player.IsPlaying);
                 _ = LoadTrackExtrasSafeAsync(_currentTrack, nextIdx);
+            }
+            else if (index < _currentQueueIndex)
+            {
+                _currentQueueIndex--;
             }
 
             _smartSelector.RecordCustomInfluence("− Из очереди", removed.Title, removed.Artist, "Удалён из очереди вручную");
@@ -462,7 +515,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
     public void FlushPersistState()
     {
-        RunOnMainLooper(PersistCurrentSectionState);
+        RunOnMainLooper(() => PersistCurrentSectionState(synchronous: true));
     }
 
     /// <summary>
@@ -511,11 +564,22 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 return;
             }
 
+            int curIdx = GetCurrentQueueIndex();
             for (int i = 0; i < _activeQueue.Count; i++)
             {
                 if (_activeQueue[i].Id == trackId)
                 {
                     _activeQueue[i] = updatedTrack;
+                    bool canReplaceSource = i < _player.MediaItemCount &&
+                        (i != curIdx || (!_player.IsPlaying && !_player.PlayWhenReady));
+                    if (canReplaceSource && File.Exists(updatedTrack.LocalFilePath))
+                    {
+                        long pos = i == curIdx ? Math.Max(0L, _player.CurrentPosition) : 0L;
+                        _player.RemoveMediaItem(i);
+                        _player.AddMediaSource(i, BuildMediaSource(updatedTrack));
+                        if (i == curIdx && pos > 0)
+                            _player.SeekTo(i, pos);
+                    }
                 }
             }
 
@@ -533,9 +597,10 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         RunOnMainLooper(() =>
         {
             _isSmartOrderEnabled = !_isSmartOrderEnabled;
+            _queueGeneration++;
             if (_isSmartOrderEnabled && _currentTrack is not null)
             {
-                ReplenishSmartQueueTail();
+                RerankUpcomingSmartItems();
             }
             PersistCurrentSectionState();
             StateChanged?.Invoke();
@@ -570,9 +635,9 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         if (_activeQueue.Count <= 1)
             return (null, null);
 
-        int idx = _currentTrack is not null ? _activeQueue.FindIndex(t => t.Id == _currentTrack.Id) : -1;
-        if (idx < 0)
-            idx = Math.Clamp(_player.CurrentMediaItemIndex, 0, _activeQueue.Count - 1);
+        int idx = GetCurrentQueueIndex();
+        if (idx < 0 || idx >= _activeQueue.Count)
+            return (null, null);
 
         var prev = idx > 0 ? _activeQueue[idx - 1] : (_repeatMode == RepeatMode.All ? _activeQueue[^1] : null);
         var next = idx + 1 < _activeQueue.Count ? _activeQueue[idx + 1] : (_repeatMode == RepeatMode.All ? _activeQueue[0] : null);
@@ -585,7 +650,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         {
             _playbackSpeed = Math.Clamp(speed, 0.5f, 2.5f);
             _player.PlaybackParameters = new PlaybackParameters(_playbackSpeed, 1.0f);
-            ApplyVideoRendererVisibilityOnly();
+            ApplyInitialAudioOffloadMode();
 
             if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
             {
@@ -602,7 +667,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         RunOnMainLooper(() =>
         {
             EnsureMediaSessionControllerConnected();
-            if (_player.IsPlaying)
+            if (_player.PlayWhenReady)
             {
                 _player.Pause();
                 PersistCurrentSectionState();
@@ -826,8 +891,9 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
         ExonLog.Error("Playback", $"ExoPlayer playback error ({error.ErrorCode}): {error.Message}", error);
 
-        // Automatic self-healing recovery if OEM hardware AudioOffload rejected a FLAC/Hi-Res stream
-        if (!_disableAudioOffloadFallback)
+        // Automatic self-healing recovery ONLY when an audio decoder/sink/offload error occurs (4000..5999)
+        bool isAudioDecoderOrSinkError = error.ErrorCode >= 4000 && error.ErrorCode < 6000;
+        if (!_disableAudioOffloadFallback && isAudioDecoderOrSinkError)
         {
             _disableAudioOffloadFallback = true;
             long resumePos = Math.Max(0L, _player.CurrentPosition);
@@ -839,42 +905,43 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         }
 
         PlaybackErrorOccurred?.Invoke($"Ошибка воспроизведения: {error.Message}");
-        if (_player.HasNextMediaItem)
+        _consecutiveErrors++;
+        if (_consecutiveErrors < 3 && _player.HasNextMediaItem)
         {
             _player.SeekToNextMediaItem();
             _player.Prepare();
             _player.Play();
         }
+        else if (_consecutiveErrors >= 3)
+        {
+            _player.Pause();
+            StateChanged?.Invoke();
+        }
+    }
+
+    public void OnPlayWhenReadyChanged(bool playWhenReady, int reason)
+    {
+        StateChanged?.Invoke();
+    }
+
+    public void OnPlaybackStateChanged(int playbackState)
+    {
+        StateChanged?.Invoke();
     }
 
     public void OnMediaItemTransition(MediaItem? mediaItem, int reason)
     {
         try
         {
-            long nowRealtime = SystemClock.ElapsedRealtime();
-            long listenedMs = _trackStartedRealtimeMs > 0 ? Math.Max(0L, nowRealtime - _trackStartedRealtimeMs) : 0L;
+            _consecutiveErrors = 0;
+            bool wasNaturalCompletion = reason == Media3TransitionReasonAuto;
+            bool wasManual = _pendingManualSelectionFlag;
+            _pendingManualSelectionFlag = false;
 
-            if (_currentTrack is not null && listenedMs > 500)
+            TrackDescriptor? prevTrack = _currentTrack;
+            if (prevTrack is not null)
             {
-                var prevTrack = _currentTrack;
-                var prevProfile = _db.GetTrackProfile(prevTrack.Id);
-                bool wasNaturalCompletion = reason == Media3TransitionReasonAuto;
-                TimeSpan effectiveListened = wasNaturalCompletion
-                    ? prevTrack.Duration
-                    : TimeSpan.FromMilliseconds(listenedMs);
-
-                var eventType = _smartSelector.RecordTransition(
-                    prevTrack,
-                    prevProfile,
-                    effectiveListened,
-                    isManualUserSelectionOfSpecificTrack: _pendingManualSelectionFlag);
-
-                float ratio = prevTrack.Duration.TotalMilliseconds > 0
-                    ? (float)(effectiveListened.TotalMilliseconds / prevTrack.Duration.TotalMilliseconds)
-                    : 1f;
-
-                int newPlayCount = _db.RecordListenOutcome(prevTrack, eventType, ratio);
-                UpdateQueueTrackPlayCount(prevTrack.Id, newPlayCount);
+                var eventType = RecordOutgoingTrackOutcome(prevTrack, wasNaturalCompletion, isManualSelection: wasManual);
 
                 if (prevTrack.Section == MediaSection.YouTube && wasNaturalCompletion)
                 {
@@ -882,36 +949,23 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                     _db.UpdateYouTubeProgress(prevTrack.Id, fullDurMs, fullDurMs, _playbackSpeed);
                 }
 
-                if (eventType == ListenEventType.CompletedPlay && prevTrack.Section == MediaSection.Navidrome)
-                {
-                    string subId = prevTrack.ExternalId;
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await _subsonic.ScrobbleAsync(subId, DateTimeOffset.UtcNow, submission: true).ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            _db.EnqueuePendingSyncAction(
-                                PendingActionType.ScrobblePlay,
-                                subId,
-                                DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
-                        }
-                    });
-                }
-
-                if (eventType == ListenEventType.EarlySkip && _isSmartOrderEnabled)
+                if (eventType == ListenEventType.EarlySkip && _isSmartOrderEnabled && !wasManual)
                 {
                     RerankUpcomingSmartItems();
                 }
             }
 
-            _pendingManualSelectionFlag = false;
-            _trackStartedRealtimeMs = nowRealtime;
-
             int idx = _player.CurrentMediaItemIndex;
-            _currentTrack = idx >= 0 && idx < _activeQueue.Count ? _activeQueue[idx] : null;
+            _currentQueueIndex = idx >= 0 && idx < _activeQueue.Count ? idx : -1;
+            _currentTrack = _currentQueueIndex >= 0 ? _activeQueue[_currentQueueIndex] : null;
+            ResetCurrentTrackPlayTimer(_player.IsPlaying);
+
+            if (wasManual && _isSmartOrderEnabled && _currentTrack is not null)
+            {
+                var pickedProfile = _db.GetTrackProfile(_currentTrack.Id);
+                _smartSelector.SeedFromManualPick(_currentTrack, pickedProfile, previousTrack: null, previousProfile: null);
+                RerankUpcomingSmartItems();
+            }
 
             if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
             {
@@ -936,13 +990,14 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
             ApplyReplayGainForCurrentTrack();
             ApplyVideoRendererVisibilityOnly();
+            TrimQueueHistoryIfNeeded();
 
-            if (_isSmartOrderEnabled && idx >= _activeQueue.Count - 3)
+            if (_isSmartOrderEnabled && _currentQueueIndex >= _activeQueue.Count - 3)
             {
                 ReplenishSmartQueueTail();
             }
 
-            _ = LoadTrackExtrasSafeAsync(_currentTrack, idx);
+            _ = LoadTrackExtrasSafeAsync(_currentTrack, _currentQueueIndex);
             ScheduleYouTubeCheckpoint();
             PersistCurrentSectionState();
             StateChanged?.Invoke();
@@ -955,11 +1010,87 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
 
     public void OnIsPlayingChanged(bool isPlaying)
     {
-        if (!isPlaying)
+        if (isPlaying)
+        {
+            _consecutiveErrors = 0;
+            if (_playSegmentStartRealtimeMs == 0)
+                _playSegmentStartRealtimeMs = SystemClock.ElapsedRealtime();
+        }
+        else
+        {
+            if (_playSegmentStartRealtimeMs > 0)
+            {
+                _accumulatedPlayMs += Math.Max(0L, SystemClock.ElapsedRealtime() - _playSegmentStartRealtimeMs);
+                _playSegmentStartRealtimeMs = 0;
+            }
             PersistCurrentSectionState();
+        }
 
         ScheduleYouTubeCheckpoint();
         StateChanged?.Invoke();
+    }
+
+    private long GetCurrentTrackListenedMs()
+    {
+        long total = _accumulatedPlayMs;
+        if (_playSegmentStartRealtimeMs > 0)
+            total += Math.Max(0L, SystemClock.ElapsedRealtime() - _playSegmentStartRealtimeMs);
+        return total;
+    }
+
+    private void ResetCurrentTrackPlayTimer(bool isCurrentlyPlaying)
+    {
+        _accumulatedPlayMs = 0;
+        _playSegmentStartRealtimeMs = isCurrentlyPlaying ? SystemClock.ElapsedRealtime() : 0L;
+    }
+
+    private ListenEventType RecordOutgoingTrackOutcome(
+        TrackDescriptor outgoingTrack,
+        bool wasNaturalCompletion,
+        bool isManualSelection)
+    {
+        long listenedMs = GetCurrentTrackListenedMs();
+        if (!wasNaturalCompletion && listenedMs <= 500)
+            return ListenEventType.ManualSwitch;
+
+        var prevProfile = _db.GetTrackProfile(outgoingTrack.Id);
+        TimeSpan effectiveListened = wasNaturalCompletion
+            ? outgoingTrack.Duration
+            : TimeSpan.FromMilliseconds(listenedMs);
+
+        var eventType = _smartSelector.RecordTransition(
+            outgoingTrack,
+            prevProfile,
+            effectiveListened,
+            isManualUserSelectionOfSpecificTrack: isManualSelection);
+
+        float ratio = outgoingTrack.Duration.TotalMilliseconds > 0
+            ? (float)(effectiveListened.TotalMilliseconds / outgoingTrack.Duration.TotalMilliseconds)
+            : 1f;
+
+        int newPlayCount = _db.RecordListenOutcome(outgoingTrack, eventType, ratio);
+        UpdateQueueTrackPlayCount(outgoingTrack.Id, newPlayCount);
+
+        if (eventType == ListenEventType.CompletedPlay && outgoingTrack.Section == MediaSection.Navidrome)
+        {
+            string subId = outgoingTrack.ExternalId;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _subsonic.ScrobbleAsync(subId, DateTimeOffset.UtcNow, submission: true).ConfigureAwait(false);
+                }
+                catch
+                {
+                    _db.EnqueuePendingSyncAction(
+                        PendingActionType.ScrobblePlay,
+                        subId,
+                        DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
+                }
+            });
+        }
+
+        return eventType;
     }
 
     private async Task LoadTrackExtrasSafeAsync(TrackDescriptor? track, int mediaIndex)
@@ -972,30 +1103,43 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 return;
             }
 
-            var profile = _db.GetTrackProfile(track.Id);
-            RunOnMainLooper(() => CurrentTrackChanged?.Invoke(track, profile));
+            var profile = await Task.Run(() => _db.GetTrackProfile(track.Id)).ConfigureAwait(false);
+            RunOnMainLooper(() =>
+            {
+                if (_currentTrack?.Id == track.Id)
+                    CurrentTrackChanged?.Invoke(track, profile);
+            });
 
             // 1. Fetch & inject cover art bytes into active MediaItem so Android System Notification shows album cover!
             byte[]? artBytes = await _coverArtLoader.GetOrFetchRawBytesAsync(track, CancellationToken.None)
                 .ConfigureAwait(false);
             if (artBytes is { Length: > 64 })
             {
-                RunOnMainLooper(() =>
+                bool isSplitVideo = track.Section == MediaSection.YouTube &&
+                    track.HasLocalVideo &&
+                    track.LocalVideoFilePath != track.LocalFilePath;
+                if (!isSplitVideo)
                 {
-                    try
+                    RunOnMainLooper(() =>
                     {
-                        if (_currentTrack?.Id == track.Id &&
-                            mediaIndex >= 0 &&
-                            mediaIndex < _player.MediaItemCount)
+                        try
                         {
-                            var curItem = _player.GetMediaItemAt(mediaIndex);
-                            var enrichedMeta = BuildMediaMetadata(track, artBytes);
-                            var updatedItem = curItem.BuildUpon()!.SetMediaMetadata(enrichedMeta)!.Build()!;
-                            _player.ReplaceMediaItem(mediaIndex, updatedItem);
+                            int liveIdx = _player.CurrentMediaItemIndex;
+                            if (_currentTrack?.Id == track.Id &&
+                                liveIdx >= 0 &&
+                                liveIdx < _activeQueue.Count &&
+                                liveIdx < _player.MediaItemCount &&
+                                _activeQueue[liveIdx].Id == track.Id)
+                            {
+                                var curItem = _player.GetMediaItemAt(liveIdx);
+                                var enrichedMeta = BuildMediaMetadata(track, artBytes);
+                                var updatedItem = curItem.BuildUpon()!.SetMediaMetadata(enrichedMeta)!.Build()!;
+                                _player.ReplaceMediaItem(liveIdx, updatedItem);
+                            }
                         }
-                    }
-                    catch { }
-                });
+                        catch { }
+                    });
+                }
             }
 
             // 2. Lazy hardware waveform extraction for local/YouTube tracks
@@ -1047,53 +1191,147 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             enableReplayGain: _isReplayGainEnabled);
     }
 
-    private void ReplenishSmartQueueTail()
+    private void TrimQueueHistoryIfNeeded()
     {
-        var pool = _db.GetTracks(_activeSection);
-        if (pool.Count <= 1)
+        if (_activeQueue.Count <= 70 || _currentQueueIndex <= 25)
             return;
 
-        var profiles = _db.GetProfilesForSection(_activeSection);
-        var affinities = _db.GetAllAffinities();
-        var nextBatch = _smartSelector.SelectNextTracks(pool, profiles, affinities, _currentTrack, count: 12);
+        int trimCount = _currentQueueIndex - 20;
+        if (trimCount <= 0 || trimCount >= _activeQueue.Count)
+            return;
 
-        foreach (var item in nextBatch)
+        _activeQueue.RemoveRange(0, trimCount);
+        if (trimCount <= _player.MediaItemCount)
+            _player.RemoveMediaItems(0, trimCount);
+        _currentQueueIndex -= trimCount;
+    }
+
+    private void ReplenishSmartQueueTail()
+    {
+        int gen = _queueGeneration;
+        MediaSection section = _activeSection;
+        TrackDescriptor? anchor = _currentTrack;
+        var sourceSnapshot = _sourcePool is { Count: > 1 } ? new List<TrackDescriptor>(_sourcePool) : null;
+        var excludedIds = _activeQueue.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+
+        _ = Task.Run(() =>
         {
-            if (_activeQueue.Count > 0 && _activeQueue[^1].Id == item.Id)
-                continue;
+            try
+            {
+                var pool = sourceSnapshot ?? _db.GetTracks(section);
+                if (pool.Count <= 1)
+                    return;
 
-            _activeQueue.Add(item);
-            _player.AddMediaSource(BuildMediaSource(item));
-        }
+                var profiles = _db.GetProfilesForSection(section);
+                var affinities = _db.GetAllAffinities();
+                var nextBatch = _smartSelector.SelectNextTracks(
+                    pool,
+                    profiles,
+                    affinities,
+                    anchor,
+                    count: 12,
+                    excludedTrackIds: excludedIds);
+                if (nextBatch.Count == 0)
+                    return;
+
+                RunOnMainLooper(() =>
+                {
+                    if (gen != _queueGeneration || section != _activeSection || !_isSmartOrderEnabled)
+                        return;
+
+                    var currentIds = _activeQueue.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+                    bool added = false;
+                    foreach (var item in nextBatch)
+                    {
+                        if (!currentIds.Add(item.Id))
+                            continue;
+
+                        _activeQueue.Add(item);
+                        _player.AddMediaSource(BuildMediaSource(item));
+                        added = true;
+                    }
+
+                    if (added)
+                    {
+                        PersistCurrentSectionState();
+                        StateChanged?.Invoke();
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("ExonPlayback", $"Smart replenish failed: {ex.Message}");
+            }
+        });
     }
 
     private void RerankUpcomingSmartItems()
     {
-        int curIdx = _player.CurrentMediaItemIndex;
-        if (curIdx < 0 || curIdx >= _activeQueue.Count - 1)
+        int curIdx = GetCurrentQueueIndex();
+        if (curIdx < 0 || curIdx >= _activeQueue.Count)
             return;
 
-        var pool = _db.GetTracks(_activeSection);
-        var profiles = _db.GetProfilesForSection(_activeSection);
-        var affinities = _db.GetAllAffinities();
-        var anchor = _activeQueue[curIdx];
+        int gen = _queueGeneration;
+        MediaSection section = _activeSection;
+        TrackDescriptor anchor = _activeQueue[curIdx];
+        var sourceSnapshot = _sourcePool is { Count: > 1 } ? new List<TrackDescriptor>(_sourcePool) : null;
+        var playedPrefixIds = _activeQueue.Take(curIdx + 1).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
 
-        var freshTail = _smartSelector.SelectNextTracks(pool, profiles, affinities, anchor, count: 15);
-        if (freshTail.Count == 0)
-            return;
-
-        int removeFrom = curIdx + 1;
-        if (removeFrom < _activeQueue.Count)
+        _ = Task.Run(() =>
         {
-            _player.RemoveMediaItems(removeFrom, _activeQueue.Count);
-            _activeQueue.RemoveRange(removeFrom, _activeQueue.Count - removeFrom);
-        }
+            try
+            {
+                var pool = sourceSnapshot ?? _db.GetTracks(section);
+                if (pool.Count <= 1)
+                    return;
 
-        foreach (var t in freshTail)
-        {
-            _activeQueue.Add(t);
-            _player.AddMediaSource(BuildMediaSource(t));
-        }
+                var profiles = _db.GetProfilesForSection(section);
+                var affinities = _db.GetAllAffinities();
+                var freshTail = _smartSelector.SelectNextTracks(
+                    pool,
+                    profiles,
+                    affinities,
+                    anchor,
+                    count: 15,
+                    excludedTrackIds: playedPrefixIds);
+                if (freshTail.Count == 0)
+                    return;
+
+                RunOnMainLooper(() =>
+                {
+                    if (gen != _queueGeneration || section != _activeSection || !_isSmartOrderEnabled)
+                        return;
+
+                    int liveCurIdx = GetCurrentQueueIndex();
+                    if (liveCurIdx < 0 || liveCurIdx >= _activeQueue.Count)
+                        return;
+
+                    int removeFrom = liveCurIdx + 1;
+                    if (removeFrom < _activeQueue.Count)
+                    {
+                        if (removeFrom < _player.MediaItemCount)
+                            _player.RemoveMediaItems(removeFrom, _player.MediaItemCount);
+                        _activeQueue.RemoveRange(removeFrom, _activeQueue.Count - removeFrom);
+                    }
+
+                    var seen = _activeQueue.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+                    foreach (var t in freshTail)
+                    {
+                        if (!seen.Add(t.Id))
+                            continue;
+                        _activeQueue.Add(t);
+                        _player.AddMediaSource(BuildMediaSource(t));
+                    }
+
+                    PersistCurrentSectionState();
+                    StateChanged?.Invoke();
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("ExonPlayback", $"Smart rerank failed: {ex.Message}");
+            }
+        });
     }
 
     private void LoadActiveQueueIntoExoPlayer(int startIndex, long startPositionMs, bool playWhenReady)
@@ -1104,6 +1342,8 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         if (_activeQueue.Count == 0)
         {
             _currentTrack = null;
+            _currentQueueIndex = -1;
+            ResetCurrentTrackPlayTimer(false);
             CurrentTrackChanged?.Invoke(null, null);
             StateChanged?.Invoke();
             return;
@@ -1116,8 +1356,9 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         }
 
         startIndex = Math.Clamp(startIndex, 0, sources.Count - 1);
+        _currentQueueIndex = startIndex;
         _currentTrack = _activeQueue[startIndex];
-        _trackStartedRealtimeMs = SystemClock.ElapsedRealtime();
+        ResetCurrentTrackPlayTimer(playWhenReady);
 
         ApplyInitialAudioOffloadMode();
         _player.RepeatMode = _repeatMode switch
@@ -1130,7 +1371,8 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         _player.SetMediaSources(sources, startIndex, Math.Max(0L, startPositionMs));
         ApplyReplayGainForCurrentTrack();
         _player.PlayWhenReady = playWhenReady;
-        _player.Prepare();
+        if (playWhenReady)
+            _player.Prepare();
 
         _ = LoadTrackExtrasSafeAsync(_currentTrack, startIndex);
         ScheduleYouTubeCheckpoint();
@@ -1214,11 +1456,11 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         return new ProgressiveMediaSource.Factory(_cachedDataSourceFactory).CreateMediaSource(netItem);
     }
 
-    private void PersistCurrentSectionState()
+    private void PersistCurrentSectionState(bool synchronous = false)
     {
         try
         {
-            int curIdx = _player.CurrentMediaItemIndex;
+            int curIdx = GetCurrentQueueIndex();
             long posMs = Math.Max(0L, _player.CurrentPosition);
 
             if (_activeSection == MediaSection.YouTube && _currentTrack is not null)
@@ -1237,7 +1479,34 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 RepeatMode: _repeatMode,
                 UpdatedAtUnix: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
-            _db.SaveSectionPlaybackState(state);
+            if (synchronous)
+            {
+                _persistSync.Wait();
+                try
+                {
+                    _db.SaveSectionPlaybackState(state);
+                }
+                finally
+                {
+                    _persistSync.Release();
+                }
+            }
+            else
+            {
+                _ = Task.Run(async () =>
+                {
+                    await _persistSync.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        _db.SaveSectionPlaybackState(state);
+                    }
+                    catch { }
+                    finally
+                    {
+                        _persistSync.Release();
+                    }
+                });
+            }
         }
         catch { }
     }
@@ -1245,6 +1514,8 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
     private void RestoreSectionState(MediaSection section, bool autoPlay)
     {
         _activeSection = section;
+        _sourcePool = null;
+        _queueGeneration++;
         var saved = _db.GetSectionPlaybackState(section);
         _isSmartOrderEnabled = saved.IsSmartOrderEnabled;
         _playbackSpeed = Math.Clamp(saved.PlaybackSpeed <= 0f ? 1.0f : saved.PlaybackSpeed, 0.5f, 2.5f);
@@ -1262,6 +1533,13 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         }
 
         int idx = _activeQueue.Count > 0 ? Math.Clamp(saved.CurrentIndex, 0, _activeQueue.Count - 1) : -1;
+        _smartSelector.ResetSession();
+        if (idx >= 0)
+        {
+            var profiles = _db.GetProfilesForSection(section);
+            _smartSelector.HydrateFromHistory(_activeQueue.Take(idx + 1), profiles, _activeQueue[idx]);
+        }
+
         long startPosMs = saved.PositionMs;
         if (section == MediaSection.YouTube && idx >= 0)
         {
@@ -1277,6 +1555,37 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             }
         }
         LoadActiveQueueIntoExoPlayer(idx >= 0 ? idx : 0, startPosMs, playWhenReady: autoPlay);
+    }
+
+    public MediaSession.MediaItemsWithStartPosition? BuildPlaybackResumptionResult()
+    {
+        if (_activeQueue.Count == 0)
+        {
+            RestoreSectionState(MediaSection.Navidrome, autoPlay: false);
+        }
+
+        if (_activeQueue.Count == 0)
+            return null;
+
+        var items = new List<MediaItem>(_activeQueue.Count);
+        foreach (var track in _activeQueue)
+        {
+            var metadata = BuildMediaMetadata(track);
+            string uriStr = !string.IsNullOrWhiteSpace(track.LocalFilePath) && File.Exists(track.LocalFilePath)
+                ? global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalFilePath))!.ToString()!
+                : _subsonic.BuildStreamUri(track.ExternalId, maxBitRateKbps: 0, format: "raw").ToString();
+
+            var item = new MediaItem.Builder()
+                .SetMediaId(track.Id)!
+                .SetUri(uriStr)!
+                .SetMediaMetadata(metadata)!
+                .Build()!;
+            items.Add(item);
+        }
+
+        int startIdx = Math.Clamp(GetCurrentQueueIndex(), 0, items.Count - 1);
+        long posMs = Math.Max(0L, _db.GetSectionPlaybackState(_activeSection).PositionMs);
+        return new MediaSession.MediaItemsWithStartPosition(items, startIdx, posMs);
     }
 
     private void UpdateQueueTrackPlayCount(string trackId, int newPlayCount)

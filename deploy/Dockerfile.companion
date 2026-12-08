@@ -1,6 +1,7 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
 WORKDIR /src
 
+COPY global.json ./
 COPY Exon.Core/Exon.Core.csproj Exon.Core/
 COPY Exon.Companion/Exon.Companion.csproj Exon.Companion/
 RUN dotnet restore Exon.Companion/Exon.Companion.csproj
@@ -10,8 +11,8 @@ COPY Exon.Companion/ Exon.Companion/
 RUN dotnet publish Exon.Companion/Exon.Companion.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
-# curl для docker healthcheck; работа строго из-под непривилегированного пользователя app (UID 1654)
-RUN apk add --no-cache curl && mkdir -p /data && chown -R app:app /data
+# curl для docker healthcheck; icu-libs и tzdata для полной локализации и TimeZoneInfo; работа строго из-под непривилегированного пользователя app (UID 1654)
+RUN apk add --no-cache curl icu-libs tzdata && mkdir -p /data && chown -R app:app /data
 
 WORKDIR /app
 USER app
@@ -19,6 +20,7 @@ USER app
 ENV ASPNETCORE_ENVIRONMENT=Production \
     ASPNETCORE_URLS=http://+:5180 \
     DOTNET_gcServer=0 \
+    DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     EXON_DATA_DIR=/data
 
 EXPOSE 5180

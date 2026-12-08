@@ -18,6 +18,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
     private const string RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
     private const string UPDATE_CHECK_KEY = "yt_dlp_release_checked_unix";
     private const string PROBE_EXTRACTOR_ARGS = "youtube:skip=hls,translated_subs";
+    private const string PROBE_FALLBACK_EXTRACTOR_ARGS = "youtube:skip=translated_subs";
     private const int PROBE_TIMEOUT_SECONDS = 45;
     private const string PROBE_SOCKET_TIMEOUT_SECONDS = "10";
     private const string PROBE_EXTRACTOR_RETRIES = "1";
@@ -49,89 +50,46 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             try
             {
                 Stopwatch probeWatch = Stopwatch.StartNew();
-                string metadata = await ProbeAsync(engine, videoId, cookies, cacheDir, progress, cancellationToken)
-                    .ConfigureAwait(false);
+                (string metadata, JsonDocument document, YtDlpFormat audio, YtDlpFormat? video, int totalCandidates) =
+                    await ProbeAndSelectFormatsAsync(engine, videoId, quality, cookies, cacheDir, progress, cancellationToken)
+                        .ConfigureAwait(false);
                 probeWatch.Stop();
-
-                using JsonDocument document = JsonDocument.Parse(metadata);
-                JsonElement root = document.RootElement;
-                if (!root.TryGetProperty("formats", out JsonElement formats) || formats.ValueKind != JsonValueKind.Array)
+                using (document)
                 {
-                    throw new YouTubeDownloadException("yt-dlp не вернул список форматов.");
-                }
+                    JsonElement root = document.RootElement;
+                    bool split = video is { HasAudio: false };
+                    string videoSummary = video is null
+                        ? "нет"
+                        : $"{video.Id} ({video.Height}p {video.VideoCodec}, {FormatSizeMb(video)})";
+                    ExonLog.Info("YouTube",
+                        $"[yt-dlp] Этап «probe» завершён для {videoId} за {probeWatch.Elapsed.TotalSeconds:0.1} с: форматов={totalCandidates}, аудио={audio.Id} ({audio.AudioCodec}, {FormatSizeMb(audio)}), видео={videoSummary}.");
 
-                List<YtDlpFormat> candidates = [];
-                foreach (JsonElement entry in formats.EnumerateArray())
-                {
-                    YtDlpFormat? format = ReadFormat(entry);
-                    if (format is not null)
+                    File.WriteAllText(infoJsonPath, metadata, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                    try
                     {
-                        candidates.Add(format);
+                        bool aria2cReady = await Task.Run(TryInitAria2c, cancellationToken).ConfigureAwait(false);
+                        stage = video is { HasAudio: true } ? "muxed" : "audio";
+                        string audioPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, audio, staging, stage,
+                            cookies.Path, cacheDir, cookies.HasAuthCookies, aria2cReady && audio.IsDirectHttp,
+                            0, split ? AUDIO_PROGRESS_PERCENT : 100, progress, cancellationToken).ConfigureAwait(false);
+                        string? videoPath = video is null ? null : audioPath;
+                        if (split)
+                        {
+                            stage = "video";
+                            videoPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, video!, staging, "video",
+                                cookies.Path, cacheDir, cookies.HasAuthCookies, aria2cReady && video!.IsDirectHttp,
+                                AUDIO_PROGRESS_PERCENT, 100, progress, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        return new DownloadedMedia(
+                            ReadString(root, "title") ?? videoId, ReadString(root, "uploader") ?? "YouTube",
+                            (long)(ReadNumber(root, "duration") * 1000), audioPath, videoPath,
+                            audio.AudioCodec, audio.Bitrate > 0 ? (int)audio.Bitrate : null);
                     }
-                }
-
-                YtDlpFormat? audio = candidates.Where(format => format.HasAudio && !format.HasVideo)
-                    .OrderByDescending(format => format.LanguagePreference)
-                    .ThenByDescending(format => format.AudioCodec == "opus")
-                    .ThenByDescending(format => format.Bitrate)
-                    .FirstOrDefault();
-                YtDlpFormat? video = null;
-                if (quality != YouTubeDownloadQuality.AudioOnlyOpus)
-                {
-                    int maxHeight = quality == YouTubeDownloadQuality.Video720p ? 720 : 1080;
-                    video = candidates
-                        .Where(format => format.HasVideo && format.Height > 0 && format.Height <= maxHeight
-                            && (format.HasAudio || audio is not null))
-                        .OrderByDescending(format => format.Height)
-                        .ThenBy(format => format.VideoCodec.StartsWith("av01", StringComparison.OrdinalIgnoreCase))
-                        .ThenBy(format => format.HasAudio)
-                        .ThenByDescending(format => format.Bitrate)
-                        .FirstOrDefault()
-                        ?? throw new YouTubeDownloadException("yt-dlp не нашёл подходящий видеоформат.");
-                }
-
-                if (video is { HasAudio: true })
-                {
-                    audio = video;
-                }
-
-                if (audio is null)
-                {
-                    throw new YouTubeDownloadException("yt-dlp не нашёл отдельный аудиоформат.");
-                }
-
-                bool split = video is { HasAudio: false };
-                string videoSummary = video is null
-                    ? "нет"
-                    : $"{video.Id} ({video.Height}p {video.VideoCodec}, {FormatSizeMb(video)})";
-                ExonLog.Info("YouTube",
-                    $"[yt-dlp] Этап «probe» завершён для {videoId} за {probeWatch.Elapsed.TotalSeconds:0.1} с: форматов={candidates.Count}, аудио={audio.Id} ({audio.AudioCodec}, {FormatSizeMb(audio)}), видео={videoSummary}.");
-
-                File.WriteAllText(infoJsonPath, metadata, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                try
-                {
-                    bool aria2cReady = await Task.Run(TryInitAria2c, cancellationToken).ConfigureAwait(false);
-                    stage = video is { HasAudio: true } ? "muxed" : "audio";
-                    string audioPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, audio, staging, stage,
-                        cookies.Path, cacheDir, cookies.HasAuthCookies, aria2cReady,
-                        0, split ? AUDIO_PROGRESS_PERCENT : 100, progress, cancellationToken).ConfigureAwait(false);
-                    string? videoPath = video is null ? null : audioPath;
-                    if (split)
+                    finally
                     {
-                        stage = "video";
-                        videoPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, video!, staging, "video",
-                            cookies.Path, cacheDir, cookies.HasAuthCookies, aria2cReady,
-                            AUDIO_PROGRESS_PERCENT, 100, progress, cancellationToken).ConfigureAwait(false);
+                        TryDeleteFile(infoJsonPath);
                     }
-
-                    return new DownloadedMedia(
-                        ReadString(root, "title") ?? videoId, ReadString(root, "uploader") ?? "YouTube",
-                        (long)(ReadNumber(root, "duration") * 1000), audioPath, videoPath,
-                        audio.AudioCodec, audio.Bitrate > 0 ? (int)audio.Bitrate : null);
-                }
-                finally
-                {
-                    TryDeleteFile(infoJsonPath);
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -163,8 +121,104 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         }
     }
 
+    private async Task<(string Metadata, JsonDocument Document, YtDlpFormat Audio, YtDlpFormat? Video, int CandidateCount)> ProbeAndSelectFormatsAsync(
+        YoutubeDL engine, string videoId, YouTubeDownloadQuality quality, ExportedCookieFile cookies, string cacheDir,
+        IProgress<YouTubeDownloadProgress>? progress, CancellationToken cancellationToken)
+    {
+        try
+        {
+            string metadata = await ProbeAsync(engine, videoId, cookies, cacheDir, PROBE_EXTRACTOR_ARGS,
+                allowAutoUpdate: true, progress, cancellationToken).ConfigureAwait(false);
+            JsonDocument document = JsonDocument.Parse(metadata);
+            try
+            {
+                (YtDlpFormat audio, YtDlpFormat? video, int count) = SelectFormats(document.RootElement, quality, allowAdaptiveProtocols: false);
+                return (metadata, document, audio, video, count);
+            }
+            catch
+            {
+                document.Dispose();
+                throw;
+            }
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+            && ex is YouTubeDownloadException or YoutubeDLException)
+        {
+            ExonLog.Warn("YouTube",
+                $"[yt-dlp] Прямые http/https форматы для {videoId} недоступны ({ex.Message}); повтор probe с HLS/DASH fallback.", ex);
+            progress?.Report(new YouTubeDownloadProgress("Поиск резервных потоков (HLS/DASH)…", null));
+            string metadata = await ProbeAsync(engine, videoId, cookies, cacheDir, PROBE_FALLBACK_EXTRACTOR_ARGS,
+                allowAutoUpdate: false, progress, cancellationToken).ConfigureAwait(false);
+            JsonDocument document = JsonDocument.Parse(metadata);
+            try
+            {
+                (YtDlpFormat audio, YtDlpFormat? video, int count) = SelectFormats(document.RootElement, quality, allowAdaptiveProtocols: true);
+                return (metadata, document, audio, video, count);
+            }
+            catch
+            {
+                document.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private static (YtDlpFormat Audio, YtDlpFormat? Video, int CandidateCount) SelectFormats(
+        JsonElement root, YouTubeDownloadQuality quality, bool allowAdaptiveProtocols)
+    {
+        if (!root.TryGetProperty("formats", out JsonElement formats) || formats.ValueKind != JsonValueKind.Array)
+        {
+            throw new YouTubeDownloadException("yt-dlp не вернул список форматов.");
+        }
+
+        List<YtDlpFormat> candidates = [];
+        foreach (JsonElement entry in formats.EnumerateArray())
+        {
+            YtDlpFormat? format = ReadFormat(entry, allowAdaptiveProtocols);
+            if (format is not null)
+            {
+                candidates.Add(format);
+            }
+        }
+
+        YtDlpFormat? audio = candidates.Where(format => format.HasAudio && !format.HasVideo)
+            .OrderByDescending(format => format.IsDirectHttp)
+            .ThenByDescending(format => format.LanguagePreference)
+            .ThenByDescending(format => format.AudioCodec == "opus")
+            .ThenByDescending(format => format.Bitrate)
+            .FirstOrDefault();
+        YtDlpFormat? video = null;
+        if (quality != YouTubeDownloadQuality.AudioOnlyOpus)
+        {
+            int maxHeight = quality == YouTubeDownloadQuality.Video720p ? 720 : 1080;
+            video = candidates
+                .Where(format => format.HasVideo && format.Height > 0 && format.Height <= maxHeight
+                    && (format.HasAudio || audio is not null))
+                .OrderByDescending(format => format.Height)
+                .ThenByDescending(format => format.IsDirectHttp)
+                .ThenBy(format => format.VideoCodec.StartsWith("av01", StringComparison.OrdinalIgnoreCase))
+                .ThenBy(format => format.HasAudio)
+                .ThenByDescending(format => format.Bitrate)
+                .FirstOrDefault()
+                ?? throw new YouTubeDownloadException("yt-dlp не нашёл подходящий видеоформат.");
+        }
+
+        if (video is { HasAudio: true })
+        {
+            audio = video;
+        }
+
+        if (audio is null)
+        {
+            throw new YouTubeDownloadException("yt-dlp не нашёл отдельный аудиоформат.");
+        }
+
+        return (audio, video, candidates.Count);
+    }
+
     private async Task<string> ProbeAsync(
         YoutubeDL engine, string videoId, ExportedCookieFile cookies, string cacheDir,
+        string extractorArgs, bool allowAutoUpdate,
         IProgress<YouTubeDownloadProgress>? progress, CancellationToken cancellationToken)
     {
         for (int attempt = 0; ; attempt++)
@@ -173,7 +227,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             deadline.CancelAfter(TimeSpan.FromSeconds(PROBE_TIMEOUT_SECONDS));
             using YoutubeDLRequest probe = CreateRequest(videoId, infoJsonPath: null, cookies.Path, cacheDir);
             probe.AddOption("--dump-single-json");
-            probe.AddOption("--extractor-args", PROBE_EXTRACTOR_ARGS);
+            probe.AddOption("--extractor-args", extractorArgs);
             probe.AddOption("--socket-timeout", PROBE_SOCKET_TIMEOUT_SECONDS);
             probe.AddOption("--extractor-retries", PROBE_EXTRACTOR_RETRIES);
             try
@@ -185,7 +239,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             {
                 throw new TimeoutException("yt-dlp не вернул список форматов вовремя.", ex);
             }
-            catch (YoutubeDLException) when (attempt == 0 && !cancellationToken.IsCancellationRequested)
+            catch (YoutubeDLException) when (allowAutoUpdate && attempt == 0 && !cancellationToken.IsCancellationRequested)
             {
                 if (!await TryAutoUpdateAsync(engine, progress, cancellationToken).ConfigureAwait(false))
                 {
@@ -507,9 +561,14 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         }
 
         long partLength = GetFileLength(partPath);
-        bool oversized = format.ExactSize is null
-            || partLength > format.ExactSize.Value
-            || (!hasAria2Control && partLength >= format.ExactSize.Value);
+        if (partLength == 0)
+        {
+            return;
+        }
+
+        bool oversized = format.ExactSize is long exact
+            ? partLength > exact || (!hasAria2Control && partLength >= exact)
+            : format.ApproximateSize is long approx && partLength > (long)(approx * 1.25);
         if (oversized)
         {
             TryDeleteFile(partPath);
@@ -559,6 +618,18 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             ? new YtDlpProgressCallback(startPercent, endPercent, progressLabel, progress, () => Volatile.Write(ref callbackReported, 1))
             : null;
 
+        using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
+        {
+            try
+            {
+                engine.DestroyProcessById(processId);
+            }
+            catch (Java.Lang.Exception)
+            {
+                // The native process may not have started yet or may already have exited.
+            }
+        });
+
         Task<YoutubeDLResponse> execution = Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -583,9 +654,9 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
                 {
                     engine.DestroyProcessById(processId);
                 }
-                catch (Java.Lang.NullPointerException)
+                catch (Java.Lang.Exception)
                 {
-                    // The native process can exit while the wrapper looks it up for cancellation.
+                    // Safety net in case cancellation fired before processId was registered natively.
                 }
             }
             else if (!useAria2c && Volatile.Read(ref callbackReported) == 0
@@ -687,20 +758,33 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
 
             return audio == format.HasAudio && video == format.HasVideo;
         }
-        catch (Java.IO.IOException)
+        catch (Java.Lang.Exception)
         {
             return false;
         }
+        finally
+        {
+            try
+            {
+                extractor.Release();
+            }
+            catch (Java.Lang.Exception)
+            {
+            }
+        }
     }
 
-    private static YtDlpFormat? ReadFormat(JsonElement entry)
+    private static YtDlpFormat? ReadFormat(JsonElement entry, bool allowAdaptiveProtocols)
     {
         string? id = ReadString(entry, "format_id");
         string? extension = ReadString(entry, "ext");
         string? protocol = ReadString(entry, "protocol");
+        bool isDirectHttp = protocol is "http" or "https";
+        bool isAdaptiveSupported = allowAdaptiveProtocols
+            && protocol is "m3u8" or "m3u8_native" or "http_dash_segments";
         if (id is null || !Regex.IsMatch(id, @"^[A-Za-z0-9_.-]+$")
             || extension is null || !Regex.IsMatch(extension, @"^[a-z0-9]+$")
-            || protocol is not ("http" or "https"))
+            || (!isDirectHttp && !isAdaptiveSupported))
         {
             return null;
         }
@@ -714,7 +798,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         int height = (int)ReadNumber(entry, "height");
         int resolution = width > 0 ? Math.Min(width, height) : height;
         int languagePreference = (int)ReadNumber(entry, "language_preference");
-        return new YtDlpFormat(id, extension, audioCodec, videoCodec, resolution,
+        return new YtDlpFormat(id, extension, protocol!, audioCodec, videoCodec, resolution,
             audioBitrate > 0 ? audioBitrate : ReadNumber(entry, "tbr"),
             exact > 0 ? exact : null, estimate > 0 ? estimate : null, languagePreference);
     }
@@ -729,9 +813,10 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             && value.TryGetDouble(out double number) ? number : 0;
 
     private sealed record YtDlpFormat(
-        string Id, string Extension, string AudioCodec, string VideoCodec, int Height, double Bitrate,
+        string Id, string Extension, string Protocol, string AudioCodec, string VideoCodec, int Height, double Bitrate,
         long? ExactSize, long? ApproximateSize, int LanguagePreference)
     {
+        public bool IsDirectHttp => Protocol is "http" or "https";
         public bool HasAudio => AudioCodec != "none";
         public bool HasVideo => VideoCodec != "none";
     }

@@ -237,12 +237,33 @@ public sealed class OnnxGpuEmbedder : IDisposable
         }
 
         float invW = 1f / Math.Max(1, windows.Count);
+        float bandMeanSum = 0f;
         for (int b = 0; b < bands; b++)
         {
-            dest128[b] = bandMean[b] * invW;
-            dest128[32 + b] = bandStd[b] * invW;
-            dest128[64 + b] = bandDelta[b] * invW;
-            dest128[96 + b] = temporalMod[b] * invW;
+            bandMean[b] *= invW;
+            bandStd[b] *= invW;
+            bandDelta[b] *= invW;
+            temporalMod[b] *= invW;
+            bandMeanSum += bandMean[b];
+        }
+
+        float bandMeanAvg = bandMeanSum / bands;
+        for (int b = 0; b < bands; b++)
+        {
+            bandMean[b] -= bandMeanAvg;
+        }
+
+        SmartQueueSelector.NormalizeInPlace(bandMean);
+        SmartQueueSelector.NormalizeInPlace(bandStd);
+        SmartQueueSelector.NormalizeInPlace(bandDelta);
+        SmartQueueSelector.NormalizeInPlace(temporalMod);
+
+        for (int b = 0; b < bands; b++)
+        {
+            dest128[b] = bandMean[b];
+            dest128[32 + b] = bandStd[b];
+            dest128[64 + b] = bandDelta[b];
+            dest128[96 + b] = temporalMod[b];
         }
     }
 
@@ -292,8 +313,7 @@ public sealed class OnnxGpuEmbedder : IDisposable
                 float coeff = 2f * MathF.Cos(omega);
                 float s1 = 0f, s2 = 0f;
 
-                int step = slice.Length > 256 ? 2 : 1;
-                for (int n = 0; n < slice.Length; n += step)
+                for (int n = 0; n < slice.Length; n++)
                 {
                     float s0 = slice[n] + (coeff * s1) - s2;
                     s2 = s1;

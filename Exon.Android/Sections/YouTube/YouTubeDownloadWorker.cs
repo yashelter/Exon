@@ -12,6 +12,7 @@ namespace Exon.Android.Sections.YouTube;
 public sealed class YouTubeDownloadWorker : ListenableWorker
 {
     private readonly CancellationTokenSource _stop = new();
+    private volatile bool _disposed;
 
     public YouTubeDownloadWorker(Context context, WorkerParameters parameters) : base(context, parameters)
     {
@@ -25,8 +26,27 @@ public sealed class YouTubeDownloadWorker : ListenableWorker
 
     public override void OnStopped()
     {
-        _stop.Cancel();
+        if (!_disposed)
+        {
+            try
+            {
+                _stop.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
         base.OnStopped();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_disposed)
+        {
+            _disposed = true;
+            _stop.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private async Task RunAsync(CallbackToFutureAdapter.Completer result, CancellationToken cancellationToken)
@@ -84,6 +104,14 @@ public sealed class YouTubeDownloadWorker : ListenableWorker
                 Volatile.Write(ref finished, 1);
             }
             ExonLog.Error("YouTube", $"Could not run WorkManager download {id}.", ex);
+            bool fgDenied = OperatingSystem.IsAndroidVersionAtLeast(31)
+                && (ex is ForegroundServiceStartNotAllowedException
+                    || ex.InnerException is ForegroundServiceStartNotAllowedException
+                    || (ex as Java.Lang.Throwable)?.Cause is ForegroundServiceStartNotAllowedException);
+            string failureMessage = fgDenied
+                ? "Android запретил запуск фоновой загрузки YouTube — откройте приложение для повтора."
+                : "Ошибка фоновой загрузки YouTube — детали в Настройки → Логи.";
+            scheduler.FailAndCleanupJob(id, failureMessage);
             result.Set(Result.InvokeFailure());
         }
     }
@@ -98,11 +126,6 @@ public sealed class YouTubeDownloadWorker : ListenableWorker
             }
             return null;
         }
-    }
-
-    private sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T>
-    {
-        public void Report(T value) => onReport(value);
     }
 
     private static async Task AwaitForegroundAsync(IListenableFuture future)

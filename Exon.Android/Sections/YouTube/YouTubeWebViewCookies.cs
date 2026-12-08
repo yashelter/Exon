@@ -87,4 +87,31 @@ internal static class YouTubeWebViewCookies
         File.WriteAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         return new ExportedCookieFile(path, snapshot.RawCookies.Count, snapshot.HasAuthCookies);
     }
+
+    public static void CleanupStaleFiles(string cacheDir)
+    {
+        if (string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(cacheDir, "yt-cookies-*.txt"))
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    ExonLog.Warn("YouTube", $"Could not delete stale cookies file {System.IO.Path.GetFileName(file)}.", ex);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ExonLog.Warn("YouTube", "Could not sweep stale yt-dlp cookies files.", ex);
+        }
+    }
 }

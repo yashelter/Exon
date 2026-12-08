@@ -53,15 +53,15 @@ public sealed class ObsidianQueueView : LinearLayout
         header.SetGravity(GravityFlags.CenterVertical);
         header.SetPadding(Dp(18), Dp(10), Dp(18), Dp(10));
 
-        var btnBack = new FrameLayout(context)
-        {
-            Clickable = true,
-            Background = ObsidianColors.Circle(Color.ParseColor("#12FFFFFF"), ObsidianColors.BorderSubtle, Math.Max(1, Dp(1)))
-        };
-        var ivBack = new ImageView(context);
-        ivBack.SetImageResource(Resource.Drawable.ic_chevron_down);
-        ivBack.SetColorFilter(ObsidianColors.TextPrimary, PorterDuff.Mode.SrcIn);
-        btnBack.AddView(ivBack, new FrameLayout.LayoutParams(Dp(18), Dp(18), GravityFlags.Center));
+        var (btnBack, _, backTouchPx) = ObsidianUiFactory.CreateCircleIconButton(
+            context,
+            Resource.Drawable.ic_chevron_down,
+            visualSizeDp: 34,
+            iconSizeDp: 18,
+            fill: Color.ParseColor("#12FFFFFF"),
+            stroke: ObsidianColors.BorderSubtle,
+            strokeWidthPx: Math.Max(1, Dp(1)),
+            contentDescription: "Закрыть очередь");
         btnBack.Click += (_, _) => CloseRequested?.Invoke();
 
         _titleLabel = new TextView(context)
@@ -72,20 +72,20 @@ public sealed class ObsidianQueueView : LinearLayout
         };
         _titleLabel.SetTextColor(ObsidianColors.TextPrimary);
 
-        _btnToggleCoeffs = MakeHeaderPill(context, "Коэфф.");
+        _btnToggleCoeffs = MakeHeaderPill(context, "Коэфф.", "Показать или скрыть коэффициенты умной очереди");
         _btnToggleCoeffs.Click += (_, _) =>
         {
             _showCoefficients = !_showCoefficients;
             RefreshQueue();
         };
 
-        _btnAddTrack = MakeHeaderPill(context, "+ Добавить");
+        _btnAddTrack = MakeHeaderPill(context, "+ Добавить", "Добавить трек в очередь");
         _btnAddTrack.Click += (_, _) => AddTrackRequested?.Invoke();
 
-        header.AddView(btnBack, new LayoutParams(Dp(34), Dp(34)) { RightMargin = Dp(10) });
+        header.AddView(btnBack, new LayoutParams(backTouchPx, backTouchPx) { RightMargin = Dp(4) });
         header.AddView(_titleLabel, new LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
-        header.AddView(_btnToggleCoeffs, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(30)) { RightMargin = Dp(6) });
-        header.AddView(_btnAddTrack, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(30)));
+        header.AddView(_btnToggleCoeffs, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(6) });
+        header.AddView(_btnAddTrack, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)));
         AddView(header, new LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         // 2. Smart Queue Influence & Session Telemetry Card
@@ -132,6 +132,25 @@ public sealed class ObsidianQueueView : LinearLayout
         _recycler.SetPadding(0, 0, 0, bottomPx + Dp(16));
     }
 
+    public void ScrollToCurrentTrack()
+    {
+        int curIdx = _svc.Playback.GetCurrentQueueIndex();
+        if (curIdx >= 0 && curIdx < _svc.Playback.ActiveQueue.Count)
+        {
+            _recycler.Post(() =>
+            {
+                if (_recycler.GetLayoutManager() is LinearLayoutManager lm)
+                {
+                    lm.ScrollToPositionWithOffset(curIdx, Dp(64));
+                }
+                else
+                {
+                    _recycler.ScrollToPosition(curIdx);
+                }
+            });
+        }
+    }
+
     public void RefreshQueue()
     {
         var sec = _svc.Playback.ActiveSection;
@@ -143,16 +162,16 @@ public sealed class ObsidianQueueView : LinearLayout
 
         _titleLabel.Text = $"Очередь ({queue.Count})";
 
-        _btnAddTrack.Background = ObsidianColors.RoundedRect(accent, Dp(15));
-        _btnAddTrack.SetTextColor(ObsidianColors.BgCanvas);
+        ObsidianUiFactory.StylePill(_btnAddTrack, accent, ObsidianColors.BgCanvas, cornerRadiusDp: 15f);
 
         _btnToggleCoeffs.Visibility = sec == MediaSection.Navidrome ? ViewStates.Visible : ViewStates.Gone;
-        _btnToggleCoeffs.Background = ObsidianColors.RoundedRect(
+        ObsidianUiFactory.StylePill(
+            _btnToggleCoeffs,
             _showCoefficients ? ObsidianColors.WithAlpha(accent, 48) : Color.ParseColor("#14FFFFFF"),
-            Dp(15),
-            _showCoefficients ? ObsidianColors.WithAlpha(accent, 120) : ObsidianColors.BorderSubtle,
-            Math.Max(1, Dp(1)));
-        _btnToggleCoeffs.SetTextColor(_showCoefficients ? accent : ObsidianColors.TextMuted);
+            _showCoefficients ? accent : ObsidianColors.TextMuted,
+            cornerRadiusDp: 15f,
+            stroke: _showCoefficients ? ObsidianColors.WithAlpha(accent, 120) : ObsidianColors.BorderSubtle,
+            strokeWidthPx: Math.Max(1, Dp(1)));
 
         // Influence history card
         var history = _svc.SmartQueue.InfluenceHistory;
@@ -195,20 +214,9 @@ public sealed class ObsidianQueueView : LinearLayout
         _adapter.Bind(queue, curIdx, isPlaying, accent, _showCoefficients && sec == MediaSection.Navidrome, _svc.SmartQueue.LastScores);
     }
 
-    private TextView MakeHeaderPill(Context ctx, string text)
-    {
-        var tv = new TextView(ctx)
-        {
-            Text = text,
-            TextSize = 11f,
-            Typeface = Typeface.DefaultBold,
-            Gravity = GravityFlags.Center,
-            Clickable = true
-        };
-        tv.SetSingleLine(true);
-        tv.SetPadding(Dp(10), 0, Dp(10), 0);
-        return tv;
-    }
+    private static TextView MakeHeaderPill(Context ctx, string text, string contentDescription) =>
+        ObsidianUiFactory.CreatePillButton(ctx, text, textSizeSp: 11f, horizontalPaddingDp: 10,
+            contentDescription: contentDescription, visualHeightDp: 30);
 
     private TextView MakeInfluenceChip(Context ctx, string text, Color fg)
     {
@@ -228,7 +236,7 @@ public sealed class ObsidianQueueView : LinearLayout
     private static string Truncate(string s, int max)
         => s.Length <= max ? s : s[..(max - 1)] + "…";
 
-    private int Dp(float v) => (int)MathF.Round(v * _density);
+    private int Dp(float v) => ObsidianUiFactory.Dp(_density, v);
 
     private sealed class QueueAdapter : RecyclerView.Adapter
     {
@@ -262,13 +270,23 @@ public sealed class ObsidianQueueView : LinearLayout
             bool showCoeffs,
             IReadOnlyDictionary<string, SmartQueueTrackScore> scores)
         {
-            _items = items;
+            var oldItems = _items;
+            int oldCurIdx = _currentIndex;
+            bool oldPlaying = _isPlaying;
+            bool oldShowCoeffs = _showCoeffs;
+            Color oldAccent = _accent;
+
+            var newItems = items is IReadOnlyList<TrackDescriptor> list ? new List<TrackDescriptor>(list) : new List<TrackDescriptor>();
+            var diff = DiffUtil.CalculateDiff(new DiffCallback(
+                oldItems, newItems, oldCurIdx, currentIndex, oldPlaying, isPlaying, oldShowCoeffs, showCoeffs, oldAccent, accent));
+
+            _items = newItems;
             _currentIndex = currentIndex;
             _isPlaying = isPlaying;
             _accent = accent;
             _showCoeffs = showCoeffs;
             _scores = scores;
-            NotifyDataSetChanged();
+            diff.DispatchUpdatesTo(this);
         }
 
         public override RecyclerView.ViewHolder OnCreateViewHolder(ViewGroup parent, int viewType)
@@ -315,15 +333,20 @@ public sealed class ObsidianQueueView : LinearLayout
                 TextSize = 14f,
                 Typeface = Typeface.DefaultBold,
                 Gravity = GravityFlags.Center,
-                Clickable = true
+                Clickable = true,
+                Focusable = true,
+                ContentDescription = "Удалить трек из очереди",
+                Background = ObsidianUiFactory.WithRipple(null)
             };
+            btnRemove.SetMinimumWidth(D(48));
+            btnRemove.SetMinimumHeight(D(48));
             btnRemove.SetTextColor(ObsidianColors.TextDim);
 
             top.AddView(idxTv, new LinearLayout.LayoutParams(D(24), ViewGroup.LayoutParams.WrapContent) { RightMargin = D(4) });
             top.AddView(eq, new LinearLayout.LayoutParams(D(13), D(12)) { RightMargin = D(6) });
             top.AddView(cover, new LinearLayout.LayoutParams(D(40), D(40)) { RightMargin = D(10) });
             top.AddView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = D(6) });
-            top.AddView(btnRemove, new LinearLayout.LayoutParams(D(32), D(32)));
+            top.AddView(btnRemove, new LinearLayout.LayoutParams(D(48), D(48)));
 
             var coeffTv = new TextView(_ctx)
             {
@@ -388,14 +411,82 @@ public sealed class ObsidianQueueView : LinearLayout
             if (!isCurrent)
                 h.Coeff.SetTextColor(ObsidianColors.TextMuted);
 
-            int captured = position;
             h.Root.Click -= h.ClickHandler;
-            h.ClickHandler = (_, _) => _onClicked(captured);
+            h.ClickHandler = (_, _) =>
+            {
+                int pos = h.BindingAdapterPosition;
+                if (pos >= 0 && pos < _items.Count)
+                    _onClicked(pos);
+            };
             h.Root.Click += h.ClickHandler;
 
             h.RemoveBtn.Click -= h.RemoveHandler;
-            h.RemoveHandler = (_, _) => _onRemove(captured);
+            h.RemoveHandler = (_, _) =>
+            {
+                int pos = h.BindingAdapterPosition;
+                if (pos >= 0 && pos < _items.Count)
+                    _onRemove(pos);
+            };
             h.RemoveBtn.Click += h.RemoveHandler;
+        }
+
+        private sealed class DiffCallback : DiffUtil.Callback
+        {
+            private readonly IReadOnlyList<TrackDescriptor> _oldItems;
+            private readonly IReadOnlyList<TrackDescriptor> _newItems;
+            private readonly int _oldCurIdx;
+            private readonly int _newCurIdx;
+            private readonly bool _oldPlaying;
+            private readonly bool _newPlaying;
+            private readonly bool _oldShowCoeffs;
+            private readonly bool _newShowCoeffs;
+            private readonly Color _oldAccent;
+            private readonly Color _newAccent;
+
+            public DiffCallback(
+                IReadOnlyList<TrackDescriptor> oldItems,
+                IReadOnlyList<TrackDescriptor> newItems,
+                int oldCurIdx,
+                int newCurIdx,
+                bool oldPlaying,
+                bool newPlaying,
+                bool oldShowCoeffs,
+                bool newShowCoeffs,
+                Color oldAccent,
+                Color newAccent)
+            {
+                _oldItems = oldItems;
+                _newItems = newItems;
+                _oldCurIdx = oldCurIdx;
+                _newCurIdx = newCurIdx;
+                _oldPlaying = oldPlaying;
+                _newPlaying = newPlaying;
+                _oldShowCoeffs = oldShowCoeffs;
+                _newShowCoeffs = newShowCoeffs;
+                _oldAccent = oldAccent;
+                _newAccent = newAccent;
+            }
+
+            public override int OldListSize => _oldItems.Count;
+            public override int NewListSize => _newItems.Count;
+
+            public override bool AreItemsTheSame(int oldItemPosition, int newItemPosition)
+                => _oldItems[oldItemPosition].Id == _newItems[newItemPosition].Id;
+
+            public override bool AreContentsTheSame(int oldItemPosition, int newItemPosition)
+            {
+                if (oldItemPosition != newItemPosition)
+                    return false;
+                bool wasCur = oldItemPosition == _oldCurIdx;
+                bool isCur = newItemPosition == _newCurIdx;
+                if (wasCur != isCur)
+                    return false;
+                if (isCur && (_oldPlaying != _newPlaying || _oldAccent != _newAccent))
+                    return false;
+                if (_oldShowCoeffs != _newShowCoeffs)
+                    return false;
+                return _oldItems[oldItemPosition].Equals(_newItems[newItemPosition]);
+            }
         }
 
         private sealed class Holder : RecyclerView.ViewHolder

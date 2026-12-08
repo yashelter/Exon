@@ -10,7 +10,14 @@ namespace Exon.Android.Sections.YouTube;
 public sealed class YouTubeTransferJobService : JobService
 {
     private readonly object _sync = new();
-    private readonly Dictionary<int, CancellationTokenSource> _jobs = new();
+    private readonly Dictionary<int, JobState> _jobs = new();
+
+    private sealed class JobState(CancellationTokenSource cancellation)
+    {
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+        public object NotificationSync { get; } = new();
+        public bool IsFinished { get; set; }
+    }
 
     public override bool OnStartJob(JobParameters? parameters)
     {
@@ -25,13 +32,14 @@ public sealed class YouTubeTransferJobService : JobService
         using Notification notification = scheduler.BuildNotification(id, initial);
         SetNotification(parameters, YouTubeDownloadScheduler.NotificationId(id), notification, JobEndNotificationPolicy.Remove);
         CancellationTokenSource cancellation = new();
+        JobState state = new(cancellation);
         lock (_sync)
         {
-            if (_jobs.TryGetValue(id, out CancellationTokenSource? previous))
+            if (_jobs.TryGetValue(id, out JobState? previous))
             {
-                previous.Cancel();
+                previous.Cancellation.Cancel();
             }
-            _jobs[id] = cancellation;
+            _jobs[id] = state;
         }
 
         long lastNotificationTicks = 0;
@@ -39,7 +47,7 @@ public sealed class YouTubeTransferJobService : JobService
         {
             lock (_sync)
             {
-                if (!_jobs.TryGetValue(id, out CancellationTokenSource? current) || current != cancellation)
+                if (!_jobs.TryGetValue(id, out JobState? current) || !ReferenceEquals(current, state) || state.IsFinished)
                 {
                     return;
                 }
@@ -52,17 +60,25 @@ public sealed class YouTubeTransferJobService : JobService
                 lastNotificationTicks = nowTicks;
             }
 
-            try
+            lock (state.NotificationSync)
             {
-                using Notification updated = scheduler.BuildNotification(id, value);
-                SetNotification(parameters, YouTubeDownloadScheduler.NotificationId(id), updated, JobEndNotificationPolicy.Remove);
-            }
-            catch (Java.Lang.Exception)
-            {
-                scheduler.UpdateNotification(id, value);
+                if (state.IsFinished || cancellation.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                try
+                {
+                    using Notification updated = scheduler.BuildNotification(id, value);
+                    SetNotification(parameters, YouTubeDownloadScheduler.NotificationId(id), updated, JobEndNotificationPolicy.Remove);
+                }
+                catch (Java.Lang.Exception ex)
+                {
+                    ExonLog.Warn("YouTube", $"SetNotification failed for active job {id}; skipping fallback notification.", ex);
+                }
             }
         });
-        _ = RunAsync(scheduler, parameters, progress, cancellation, cancellation.Token);
+        _ = RunAsync(scheduler, parameters, progress, state, cancellation.Token);
         return true;
     }
 
@@ -75,9 +91,10 @@ public sealed class YouTubeTransferJobService : JobService
 
         lock (_sync)
         {
-            if (_jobs.Remove(parameters.JobId, out CancellationTokenSource? cancellation))
+            if (_jobs.Remove(parameters.JobId, out JobState? state))
             {
-                cancellation.Cancel();
+                state.IsFinished = true;
+                state.Cancellation.Cancel();
             }
         }
 
@@ -93,7 +110,7 @@ public sealed class YouTubeTransferJobService : JobService
 
     private async Task RunAsync(
         YouTubeDownloadScheduler scheduler, JobParameters parameters, IProgress<YouTubeDownloadProgress> progress,
-        CancellationTokenSource cancellation, CancellationToken cancellationToken)
+        JobState state, CancellationToken cancellationToken)
     {
         bool retry = false;
         try
@@ -109,23 +126,22 @@ public sealed class YouTubeTransferJobService : JobService
             bool shouldFinish;
             lock (_sync)
             {
-                shouldFinish = _jobs.TryGetValue(parameters.JobId, out CancellationTokenSource? current) && current == cancellation;
+                shouldFinish = _jobs.TryGetValue(parameters.JobId, out JobState? current) && ReferenceEquals(current, state);
                 if (shouldFinish)
                 {
                     _jobs.Remove(parameters.JobId);
                 }
             }
 
-            if (shouldFinish)
+            lock (state.NotificationSync)
             {
-                JobFinished(parameters, retry);
+                state.IsFinished = true;
+                if (shouldFinish)
+                {
+                    JobFinished(parameters, retry);
+                }
             }
-            cancellation.Dispose();
+            state.Cancellation.Dispose();
         }
-    }
-
-    private sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T>
-    {
-        public void Report(T value) => onReport(value);
     }
 }

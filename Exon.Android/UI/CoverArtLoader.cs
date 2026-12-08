@@ -25,12 +25,16 @@ namespace Exon.Android.UI;
 /// </summary>
 public sealed class CoverArtLoader
 {
+    private const long MaxDiskCacheBytes = 64L * 1024L * 1024L;
+
     private readonly HttpClient _http;
     private readonly OpenSubsonicClient _subsonic;
     private readonly string _diskCacheDir;
     private readonly LruCache _memoryCache;
     private readonly Handler _mainHandler = new(Looper.MainLooper!);
     private readonly ConcurrentDictionary<string, Task<byte[]?>> _inFlight = new(StringComparer.Ordinal);
+    private int _writeCount;
+    private int _trimmingDisk;
 
     public CoverArtLoader(HttpClient http, OpenSubsonicClient subsonic, string baseCacheDir)
     {
@@ -208,6 +212,8 @@ public sealed class CoverArtLoader
                     await File.WriteAllBytesAsync(tmp, bytes, ct).ConfigureAwait(false);
                     if (File.Exists(diskPath)) File.Delete(diskPath);
                     File.Move(tmp, diskPath);
+                    if (Interlocked.Increment(ref _writeCount) % 16 == 0)
+                        _ = Task.Run(TrimDiskCacheIfNeeded);
                 }
                 catch { }
                 return bytes;
@@ -242,13 +248,49 @@ public sealed class CoverArtLoader
             using var decodeOpts = new BitmapFactory.Options
             {
                 InSampleSize = sampleSize,
-                InPreferredConfig = reqSizePx <= 200 ? Bitmap.Config.Rgb565 : Bitmap.Config.Argb8888
+                InPreferredConfig = Bitmap.Config.Argb8888
             };
             return BitmapFactory.DecodeByteArray(data, 0, data.Length, decodeOpts);
         }
         catch
         {
             return null;
+        }
+    }
+
+    private void TrimDiskCacheIfNeeded()
+    {
+        if (Interlocked.CompareExchange(ref _trimmingDisk, 1, 0) != 0)
+            return;
+        try
+        {
+            var files = new DirectoryInfo(_diskCacheDir).GetFiles("*.img");
+            long totalBytes = 0;
+            foreach (var f in files)
+                totalBytes += f.Length;
+
+            if (totalBytes <= MaxDiskCacheBytes)
+                return;
+
+            Array.Sort(files, static (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+            long targetBytes = (long)(MaxDiskCacheBytes * 0.75);
+            foreach (var f in files)
+            {
+                if (totalBytes <= targetBytes)
+                    break;
+                try
+                {
+                    long len = f.Length;
+                    f.Delete();
+                    totalBytes -= len;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        finally
+        {
+            Volatile.Write(ref _trimmingDisk, 0);
         }
     }
 

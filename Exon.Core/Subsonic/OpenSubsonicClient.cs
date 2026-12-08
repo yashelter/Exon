@@ -39,11 +39,14 @@ public sealed class OpenSubsonicClient
 
     private readonly HttpClient _http;
     private SubsonicCredentials? _credentials;
+    private string? _sessionSalt;
 
     public OpenSubsonicClient(HttpClient httpClient, SubsonicCredentials? credentials = null)
     {
         _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _credentials = credentials;
+        if (credentials is not null)
+            _sessionSalt = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
     }
 
     public SubsonicCredentials? Credentials => _credentials;
@@ -51,6 +54,7 @@ public sealed class OpenSubsonicClient
     public void Configure(SubsonicCredentials credentials)
     {
         _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
+        _sessionSalt = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
     }
 
     public async Task<bool> PingAsync(CancellationToken ct = default)
@@ -251,18 +255,18 @@ public sealed class OpenSubsonicClient
             ("maxBitRate", maxBitRateKbps.ToString(CultureInfo.InvariantCulture)),
             ("format", maxBitRateKbps == 0 ? "raw" : format)
         };
-        return BuildEndpointUri("stream.view", query);
+        return BuildEndpointUri("stream.view", query, _sessionSalt);
     }
 
     public Uri BuildDownloadUri(string subsonicSongId)
-        => BuildEndpointUri("download.view", new[] { ("id", subsonicSongId) });
+        => BuildEndpointUri("download.view", new[] { ("id", subsonicSongId) }, _sessionSalt);
 
     public Uri BuildCoverArtUri(string coverArtId, int sizePx = 600)
         => BuildEndpointUri("getCoverArt.view", new[]
         {
             ("id", coverArtId),
             ("size", sizePx.ToString(CultureInfo.InvariantCulture))
-        });
+        }, _sessionSalt);
 
     private async Task<SubsonicResponseBody?> GetEnvelopeAsync(
         string endpoint,
@@ -303,9 +307,12 @@ public sealed class OpenSubsonicClient
     }
 
     public Uri BuildEndpointUri(string endpoint, IReadOnlyList<(string Key, string Value)> extraParams)
+        => BuildEndpointUri(endpoint, extraParams, fixedSalt: null);
+
+    private Uri BuildEndpointUri(string endpoint, IReadOnlyList<(string Key, string Value)> extraParams, string? fixedSalt)
     {
         var creds = _credentials ?? throw new InvalidOperationException("Subsonic credentials are not configured.");
-        var (salt, token) = creds.CreateAuthToken();
+        var (salt, token) = creds.CreateAuthToken(fixedSalt);
 
         var sb = new StringBuilder(256);
         sb.Append(creds.NormalizedBaseUrl)

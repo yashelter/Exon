@@ -225,29 +225,57 @@ public static class Program
         {
             if (tr.FileSizeBytes > 0 && tr.FileSizeBytes == size)
             {
-                if (stemNorm.Contains(NormalizeToken(tr.Title), StringComparison.OrdinalIgnoreCase))
+                string titleNorm = NormalizeToken(tr.Title);
+                if (titleNorm.Length > 0 && stemNorm.Contains(titleNorm, StringComparison.OrdinalIgnoreCase))
                     return tr;
             }
         }
 
-        foreach (var tr in serverTracks)
+        if (size > 0)
         {
-            if (tr.FileSizeBytes > 0 && tr.FileSizeBytes == size)
-                return tr;
+            TrackDescriptor? uniqueSizeMatch = null;
+            int sizeMatches = 0;
+            foreach (var tr in serverTracks)
+            {
+                if (tr.FileSizeBytes == size)
+                {
+                    uniqueSizeMatch = tr;
+                    sizeMatches++;
+                    if (sizeMatches > 1)
+                        break;
+                }
+            }
+
+            if (sizeMatches == 1 && uniqueSizeMatch is not null)
+            {
+                string artistNorm = NormalizeToken(uniqueSizeMatch.Artist);
+                if (uniqueSizeMatch.Title.Length < 3 ||
+                    (artistNorm.Length > 0 && stemNorm.Contains(artistNorm, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return uniqueSizeMatch;
+                }
+            }
         }
 
-        // 2. Title token match inside filename stem
+        // 2. Title token match inside filename stem (guard against short ambiguous substrings)
         foreach (var kvp in byTitleToken)
         {
-            if (kvp.Key.Length >= 3 && stemNorm.Contains(kvp.Key, StringComparison.OrdinalIgnoreCase))
+            bool keyMatches = kvp.Key.Length >= 4
+                ? stemNorm.Contains(kvp.Key, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(stemNorm, kvp.Key, StringComparison.OrdinalIgnoreCase);
+
+            if (!keyMatches)
+                continue;
+
+            foreach (var candidate in kvp.Value)
             {
-                foreach (var candidate in kvp.Value)
-                {
-                    if (stemNorm.Contains(NormalizeToken(candidate.Artist), StringComparison.OrdinalIgnoreCase))
-                        return candidate;
-                }
-                return kvp.Value[0];
+                string artistNorm = NormalizeToken(candidate.Artist);
+                if (artistNorm.Length > 0 && stemNorm.Contains(artistNorm, StringComparison.OrdinalIgnoreCase))
+                    return candidate;
             }
+
+            if (kvp.Value.Count == 1 && kvp.Key.Length >= 6)
+                return kvp.Value[0];
         }
 
         return null;

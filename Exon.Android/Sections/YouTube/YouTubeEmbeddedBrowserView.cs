@@ -38,17 +38,21 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
         // 1. Sleek Obsidian Browser Navigation Bar
         var navBar = new LinearLayout(context) { Orientation = Orientation.Horizontal };
         navBar.SetGravity(GravityFlags.CenterVertical);
-        navBar.SetPadding(Dp(6), Dp(5), Dp(6), Dp(5));
+        navBar.SetPadding(Dp(6), Dp(2), Dp(6), Dp(2));
         navBar.Background = ObsidianColors.RoundedRect(
             ObsidianColors.BgChip,
             Dp(12),
             ObsidianColors.BorderSubtle,
             Math.Max(1, Dp(1)));
 
-        var btnBack = MakeVectorBtn(context, Resource.Drawable.ic_chevron_left);
+        var (btnBack, _, backW, backH) = ObsidianUiFactory.CreateRoundedIconButton(
+            context, Resource.Drawable.ic_chevron_left, 34, 30, 16, 8f,
+            Color.ParseColor("#14FFFFFF"), contentDescription: "Назад");
         btnBack.Click += (_, _) => { if (_webView?.CanGoBack() == true) _webView.GoBack(); };
 
-        var btnHome = MakeVectorBtn(context, Resource.Drawable.ic_home);
+        var (btnHome, _, homeW, homeH) = ObsidianUiFactory.CreateRoundedIconButton(
+            context, Resource.Drawable.ic_home, 34, 30, 16, 8f,
+            Color.ParseColor("#14FFFFFF"), contentDescription: "Домой на YouTube");
         btnHome.Click += (_, _) => _webView?.LoadUrl("https://m.youtube.com");
 
         _urlPill = new TextView(context)
@@ -61,13 +65,15 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
         _urlPill.SetPadding(Dp(10), Dp(6), Dp(10), Dp(6));
         _urlPill.Background = ObsidianColors.RoundedRect(Color.ParseColor("#55000000"), Dp(9));
 
-        var btnReload = MakeVectorBtn(context, Resource.Drawable.ic_refresh);
+        var (btnReload, _, reloadW, reloadH) = ObsidianUiFactory.CreateRoundedIconButton(
+            context, Resource.Drawable.ic_refresh, 34, 30, 16, 8f,
+            Color.ParseColor("#14FFFFFF"), contentDescription: "Обновить страницу");
         btnReload.Click += (_, _) => _webView?.Reload();
 
-        navBar.AddView(btnBack, new LayoutParams(Dp(34), Dp(30)) { RightMargin = Dp(4) });
-        navBar.AddView(btnHome, new LayoutParams(Dp(34), Dp(30)) { RightMargin = Dp(6) });
-        navBar.AddView(_urlPill, new LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(6) });
-        navBar.AddView(btnReload, new LayoutParams(Dp(34), Dp(30)));
+        navBar.AddView(btnBack, new LayoutParams(backW, backH));
+        navBar.AddView(btnHome, new LayoutParams(homeW, homeH) { RightMargin = Dp(2) });
+        navBar.AddView(_urlPill, new LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(2) });
+        navBar.AddView(btnReload, new LayoutParams(reloadW, reloadH));
         AddView(navBar, new LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
         {
             LeftMargin = Dp(12),
@@ -122,19 +128,19 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
         _detectedVideoLabel.SetTextColor(ObsidianColors.TextPrimary);
         _detectedVideoLabel.SetSingleLine(true);
 
-        var btn1080 = MakeActionPill(context, "До 1080p", ObsidianColors.AccentNavidrome, ObsidianColors.BgCanvas);
+        var btn1080 = MakeActionPill(context, "До 1080p", ObsidianColors.AccentNavidrome, ObsidianColors.BgCanvas, "Скачать видео до 1080p");
         btn1080.Click += (_, _) => TriggerDownload(YouTubeDownloadQuality.Video1080p);
 
-        var btn720 = MakeActionPill(context, "До 720p", ObsidianColors.BgElevated, ObsidianColors.TextPrimary);
+        var btn720 = MakeActionPill(context, "До 720p", ObsidianColors.BgElevated, ObsidianColors.TextPrimary, "Скачать видео до 720p");
         btn720.Click += (_, _) => TriggerDownload(YouTubeDownloadQuality.Video720p);
 
-        var btnAudio = MakeActionPill(context, "Звук", ObsidianColors.AccentYouTube, ObsidianColors.BgCanvas);
+        var btnAudio = MakeActionPill(context, "Звук", ObsidianColors.AccentYouTube, ObsidianColors.BgCanvas, "Скачать только аудио");
         btnAudio.Click += (_, _) => TriggerDownload(YouTubeDownloadQuality.AudioOnlyOpus);
 
         _downloadDock.AddView(_detectedVideoLabel, new LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(6) });
-        _downloadDock.AddView(btn1080, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(32)) { RightMargin = Dp(5) });
-        _downloadDock.AddView(btn720, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(32)) { RightMargin = Dp(5) });
-        _downloadDock.AddView(btnAudio, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(32)));
+        _downloadDock.AddView(btn1080, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(5) });
+        _downloadDock.AddView(btn720, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(5) });
+        _downloadDock.AddView(btnAudio, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)));
 
         AddView(_downloadDock, new LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
         {
@@ -215,7 +221,6 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
             try
             {
                 _webView?.OnResume();
-                _webView?.ResumeTimers();
             }
             catch { }
         }
@@ -226,10 +231,33 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
                 CookieManager.Instance?.Flush();
                 _webView.EvaluateJavascript("document.querySelectorAll('video,audio').forEach(e => e.pause());", null);
                 _webView.OnPause();
-                _webView.PauseTimers();
             }
             catch { }
         }
+    }
+
+    public void DestroyWebView()
+    {
+        if (_webView is null)
+            return;
+
+        WebView webView = _webView;
+        _webView = null;
+        try
+        {
+            CookieManager.Instance?.Flush();
+            webView.StopLoading();
+            webView.OnPause();
+            if (webView.Parent is ViewGroup parent)
+            {
+                parent.RemoveView(webView);
+            }
+            webView.SetWebViewClient(null!);
+            webView.SetWebChromeClient(null);
+            webView.RemoveAllViews();
+            webView.Destroy();
+        }
+        catch { }
     }
 
     private void EnsureWebViewCreated()
@@ -311,40 +339,15 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
         _onDownloadRequested(_currentUrl, quality);
     }
 
-    private FrameLayout MakeVectorBtn(Context ctx, int drawableRes)
+    private TextView MakeActionPill(Context ctx, string text, Color bg, Color fg, string contentDescription)
     {
-        var host = new FrameLayout(ctx)
-        {
-            Clickable = true,
-            Background = ObsidianColors.RoundedRect(Color.ParseColor("#14FFFFFF"), Dp(8))
-        };
-        var iv = new ImageView(ctx);
-        iv.SetImageResource(drawableRes);
-        iv.SetColorFilter(ObsidianColors.TextPrimary, PorterDuff.Mode.SrcIn);
-        iv.SetScaleType(ImageView.ScaleType.FitCenter);
-        host.AddView(iv, new FrameLayout.LayoutParams(Dp(16), Dp(16), GravityFlags.Center));
-        return host;
-    }
-
-    private TextView MakeActionPill(Context ctx, string text, Color bg, Color fg)
-    {
-        var tv = new TextView(ctx)
-        {
-            Text = text,
-            TextSize = 11f,
-            Typeface = Typeface.DefaultBold,
-            Gravity = GravityFlags.Center,
-            Clickable = true
-        };
-        tv.SetSingleLine(true);
-        tv.SetPadding(Dp(11), 0, Dp(11), 0);
-        tv.SetTextColor(fg);
-        tv.Background = ObsidianColors.RoundedRect(bg, Dp(16));
+        var tv = ObsidianUiFactory.CreatePillButton(ctx, text, textSizeSp: 11f, horizontalPaddingDp: 11,
+            contentDescription: contentDescription, visualHeightDp: 32);
+        ObsidianUiFactory.StylePill(tv, bg, fg, cornerRadiusDp: 16f);
         return tv;
     }
 
-    private int Dp(float v)
-        => (int)MathF.Round(v * (Resources?.DisplayMetrics?.Density ?? 2.75f));
+    private int Dp(float v) => ObsidianUiFactory.Dp(Context, v);
 
     private sealed class EmbeddedYouTubeClient : WebViewClient
     {

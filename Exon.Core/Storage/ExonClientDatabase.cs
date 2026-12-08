@@ -228,9 +228,7 @@ public sealed partial class ExonClientDatabase : IDisposable
               """;
         if (!preserveLocalPaths)
         {
-            localConflictSql += preserveEngagement
-                ? " play_count = tracks.play_count"
-                : " play_count = excluded.play_count";
+            localConflictSql += " play_count = MAX(tracks.play_count, excluded.play_count)";
         }
 
         cmd.CommandText = $"""
@@ -496,7 +494,8 @@ public sealed partial class ExonClientDatabase : IDisposable
                 ON CONFLICT(track_id) DO UPDATE SET
                     match_fingerprint = COALESCE(excluded.match_fingerprint, track_profiles.match_fingerprint),
                     profile_blob = excluded.profile_blob,
-                    version = excluded.version;
+                    version = excluded.version
+                WHERE excluded.version >= track_profiles.version;
 
                 UPDATE tracks
                 SET rg_track_db = COALESCE(tracks.rg_track_db, $rgdb),
@@ -750,6 +749,96 @@ public sealed partial class ExonClientDatabase : IDisposable
         cmd.CommandText = "DELETE FROM playlists WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", playlistId);
         cmd.ExecuteNonQuery();
+    }
+
+    public List<(string TrackId, string? LocalFilePath)> DeleteMissingNavidromeTracks(IReadOnlySet<string> validTrackIds)
+    {
+        var toDelete = new List<(string TrackId, string? LocalFilePath)>();
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        using (var sel = conn.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT id, local_file_path FROM tracks WHERE section = $sec;";
+            sel.Parameters.AddWithValue("$sec", (int)MediaSection.Navidrome);
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                string id = r.GetString(0);
+                if (!validTrackIds.Contains(id))
+                {
+                    string? lpath = r.IsDBNull(1) ? null : r.GetString(1);
+                    toDelete.Add((id, lpath));
+                }
+            }
+        }
+
+        if (toDelete.Count > 0)
+        {
+            using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = """
+                DELETE FROM playlist_tracks WHERE track_id = $id;
+                DELETE FROM track_profiles WHERE track_id = $id;
+                DELETE FROM user_affinity WHERE track_id = $id;
+                DELETE FROM tracks WHERE id = $id;
+                """;
+            var pId = del.Parameters.Add("$id", SqliteType.Text);
+            foreach (var (trackId, _) in toDelete)
+            {
+                pId.Value = trackId;
+                del.ExecuteNonQuery();
+            }
+        }
+
+        tx.Commit();
+        return toDelete;
+    }
+
+    public int DeleteMissingNavidromePlaylists(IReadOnlySet<string> validPlaylistIds)
+    {
+        var toDelete = new List<string>();
+        using var conn = OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        using (var sel = conn.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = """
+                SELECT id, external_id FROM playlists
+                WHERE section = $sec AND external_id NOT LIKE 'offline-%';
+                """;
+            sel.Parameters.AddWithValue("$sec", (int)MediaSection.Navidrome);
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                string id = r.GetString(0);
+                if (!validPlaylistIds.Contains(id))
+                {
+                    toDelete.Add(id);
+                }
+            }
+        }
+
+        if (toDelete.Count > 0)
+        {
+            using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = """
+                DELETE FROM playlist_tracks WHERE playlist_id = $id;
+                DELETE FROM playlists WHERE id = $id;
+                """;
+            var pId = del.Parameters.Add("$id", SqliteType.Text);
+            foreach (string pid in toDelete)
+            {
+                pId.Value = pid;
+                del.ExecuteNonQuery();
+            }
+        }
+
+        tx.Commit();
+        return toDelete.Count;
     }
 
     /// <summary>

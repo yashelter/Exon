@@ -1,9 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
 using Android.OS;
 using Android.Util;
 
@@ -24,7 +29,7 @@ public sealed record ExonLogEntry(
     string? ExceptionDetails = null);
 
 /// <summary>
-/// Thread-safe in-app diagnostic log buffer + lightweight persistent log file.
+/// Thread-safe in-app diagnostic log buffer + asynchronous persistent log file.
 /// Captures all playback, sync, YouTube download, permission, and crash errors so
 /// the user can inspect and copy them directly from the Settings tab.
 /// </summary>
@@ -32,12 +37,25 @@ public static class ExonLog
 {
     private const int MaxEntries = 400;
     private const long MaxFileBytes = 256 * 1024;
+    private const int TrimRetainLines = 250;
 
     private static readonly object Sync = new();
     private static readonly List<ExonLogEntry> Entries = new(128);
+    private static readonly Regex LogLineRegex = new(
+        @"^\[(?<time>\d{2}:\d{2}:\d{2})\] \[(?<lvl>INF|WRN|ERR)\] \[(?<tag>[^\]]+)\] (?<msg>.*)$",
+        RegexOptions.Compiled);
+
+    private static readonly Channel<LogWriteOp> WriteChannel = Channel.CreateUnbounded<LogWriteOp>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private static int _writerStarted;
     private static string? _logFilePath;
 
     public static event Action? EntriesChanged;
+
+    private abstract record LogWriteOp;
+    private sealed record AppendOp(string Text) : LogWriteOp;
+    private sealed record ClearOp : LogWriteOp;
+    private sealed record FlushOp(TaskCompletionSource Done) : LogWriteOp;
 
     public static void Initialize(string appFilesDir)
     {
@@ -50,30 +68,54 @@ public static class ExonLog
 
                 if (File.Exists(_logFilePath))
                 {
-                    var fi = new FileInfo(_logFilePath);
-                    if (fi.Length > MaxFileBytes)
-                    {
-                        var lines = File.ReadAllLines(_logFilePath);
-                        File.WriteAllLines(_logFilePath, lines.Skip(Math.Max(0, lines.Length - 250)));
-                    }
+                    TrimLogFileIfOversized(_logFilePath);
 
-                    // Restore last errors from previous session so crash diagnostics remain visible
+                    // Restore last entries from previous session so crash diagnostics remain visible
                     var tailLines = File.ReadAllLines(_logFilePath).TakeLast(80);
                     foreach (var line in tailLines)
                     {
                         if (string.IsNullOrWhiteSpace(line)) continue;
-                        var lvl = line.Contains("[ERR]", StringComparison.Ordinal)
-                            ? ExonLogLevel.Error
-                            : line.Contains("[WRN]", StringComparison.Ordinal)
-                                ? ExonLogLevel.Warn
-                                : ExonLogLevel.Info;
-                        Entries.Add(new ExonLogEntry(DateTime.Now, lvl, "PrevSession", line));
+                        Match match = LogLineRegex.Match(line);
+                        if (match.Success)
+                        {
+                            ExonLogLevel lvl = match.Groups["lvl"].Value switch
+                            {
+                                "ERR" => ExonLogLevel.Error,
+                                "WRN" => ExonLogLevel.Warn,
+                                _ => ExonLogLevel.Info
+                            };
+                            DateTime localTime = TimeSpan.TryParseExact(
+                                match.Groups["time"].Value, @"hh\:mm\:ss", CultureInfo.InvariantCulture, out TimeSpan tod)
+                                ? DateTime.Today.Add(tod)
+                                : DateTime.Now;
+                            string tag = $"Prev:{match.Groups["tag"].Value}";
+                            Entries.Add(new ExonLogEntry(localTime, lvl, tag, match.Groups["msg"].Value));
+                        }
+                        else if (Entries.Count > 0 && Entries[^1].Tag.StartsWith("Prev:", StringComparison.Ordinal))
+                        {
+                            ExonLogEntry last = Entries[^1];
+                            string nl = global::System.Environment.NewLine;
+                            string combined = string.IsNullOrEmpty(last.ExceptionDetails)
+                                ? line
+                                : $"{last.ExceptionDetails}{nl}{line}";
+                            Entries[^1] = last with { ExceptionDetails = combined };
+                        }
+                        else
+                        {
+                            ExonLogLevel lvl = line.Contains("[ERR]", StringComparison.Ordinal)
+                                ? ExonLogLevel.Error
+                                : line.Contains("[WRN]", StringComparison.Ordinal)
+                                    ? ExonLogLevel.Warn
+                                    : ExonLogLevel.Info;
+                            Entries.Add(new ExonLogEntry(DateTime.Now, lvl, "PrevSession", line));
+                        }
                     }
                 }
             }
             catch { }
         }
 
+        EnsureWriterStarted();
         Info("App", $"Exon запущен · Android {Build.VERSION.Release} (API {(int)Build.VERSION.SdkInt}) · {Build.Manufacturer} {Build.Model} · {RuntimeInformation.ProcessArchitecture}");
     }
 
@@ -109,14 +151,21 @@ public static class ExonLog
         lock (Sync)
         {
             Entries.Clear();
-            try
-            {
-                if (!string.IsNullOrEmpty(_logFilePath) && File.Exists(_logFilePath))
-                    File.WriteAllText(_logFilePath, string.Empty);
-            }
-            catch { }
         }
+        WriteChannel.Writer.TryWrite(new ClearOp());
         EntriesChanged?.Invoke();
+    }
+
+    public static void Flush(int timeoutMs = 250)
+    {
+        if (Volatile.Read(ref _writerStarted) == 0)
+            return;
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (WriteChannel.Writer.TryWrite(new FlushOp(tcs)))
+        {
+            tcs.Task.Wait(timeoutMs);
+        }
     }
 
     public static string FormatForClipboard(bool errorsOnly)
@@ -131,13 +180,21 @@ public static class ExonLog
 
         foreach (var e in list)
         {
-            string lvl = e.Level switch
+            if (string.Equals(e.Tag, "PrevSession", StringComparison.Ordinal))
             {
-                ExonLogLevel.Error => "ERR",
-                ExonLogLevel.Warn => "WRN",
-                _ => "INF"
-            };
-            sb.AppendLine($"[{e.LocalTime:HH:mm:ss}] [{lvl}] [{e.Tag}] {e.Message}");
+                sb.AppendLine($"[PrevSession] {e.Message}");
+            }
+            else
+            {
+                string lvl = e.Level switch
+                {
+                    ExonLogLevel.Error => "ERR",
+                    ExonLogLevel.Warn => "WRN",
+                    _ => "INF"
+                };
+                sb.AppendLine($"[{e.LocalTime:HH:mm:ss}] [{lvl}] [{e.Tag}] {e.Message}");
+            }
+
             if (!string.IsNullOrWhiteSpace(e.ExceptionDetails))
             {
                 sb.AppendLine(e.ExceptionDetails);
@@ -164,32 +221,112 @@ public static class ExonLog
                 break;
         }
 
+        bool hasFile;
         lock (Sync)
         {
             Entries.Add(entry);
             if (Entries.Count > MaxEntries)
                 Entries.RemoveRange(0, Entries.Count - MaxEntries);
+            hasFile = !string.IsNullOrEmpty(_logFilePath);
+        }
 
-            try
+        if (hasFile)
+        {
+            string lvl = level switch
             {
-                if (!string.IsNullOrEmpty(_logFilePath))
-                {
-                    string lvl = level switch
-                    {
-                        ExonLogLevel.Error => "ERR",
-                        ExonLogLevel.Warn => "WRN",
-                        _ => "INF"
-                    };
-                    string nl = global::System.Environment.NewLine;
-                    string line = details is null
-                        ? $"[{entry.LocalTime:HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}"
-                        : $"[{entry.LocalTime:HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}{details}{nl}";
-                    File.AppendAllText(_logFilePath, line);
-                }
-            }
-            catch { }
+                ExonLogLevel.Error => "ERR",
+                ExonLogLevel.Warn => "WRN",
+                _ => "INF"
+            };
+            string nl = global::System.Environment.NewLine;
+            string line = details is null
+                ? $"[{entry.LocalTime:HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}"
+                : $"[{entry.LocalTime:HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}{details}{nl}";
+            EnsureWriterStarted();
+            WriteChannel.Writer.TryWrite(new AppendOp(line));
         }
 
         EntriesChanged?.Invoke();
+    }
+
+    private static void EnsureWriterStarted()
+    {
+        if (Interlocked.CompareExchange(ref _writerStarted, 1, 0) == 0)
+        {
+            _ = Task.Run(ProcessWriteQueueAsync);
+        }
+    }
+
+    private static async Task ProcessWriteQueueAsync()
+    {
+        var batch = new StringBuilder(1024);
+        while (await WriteChannel.Reader.WaitToReadAsync().ConfigureAwait(false))
+        {
+            string? path;
+            lock (Sync)
+            {
+                path = _logFilePath;
+            }
+
+            batch.Clear();
+            List<TaskCompletionSource>? flushes = null;
+            bool cleared = false;
+
+            while (WriteChannel.Reader.TryRead(out LogWriteOp? op))
+            {
+                switch (op)
+                {
+                    case AppendOp append:
+                        batch.Append(append.Text);
+                        break;
+                    case ClearOp:
+                        batch.Clear();
+                        cleared = true;
+                        break;
+                    case FlushOp flush:
+                        flushes ??= new List<TaskCompletionSource>(2);
+                        flushes.Add(flush.Done);
+                        break;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(path))
+            {
+                try
+                {
+                    if (cleared)
+                    {
+                        File.WriteAllText(path, string.Empty);
+                    }
+                    if (batch.Length > 0)
+                    {
+                        File.AppendAllText(path, batch.ToString());
+                        TrimLogFileIfOversized(path);
+                    }
+                }
+                catch { }
+            }
+
+            if (flushes is not null)
+            {
+                foreach (TaskCompletionSource tcs in flushes)
+                {
+                    tcs.TrySetResult();
+                }
+            }
+        }
+    }
+
+    private static void TrimLogFileIfOversized(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        var fi = new FileInfo(path);
+        if (fi.Length > MaxFileBytes)
+        {
+            var lines = File.ReadAllLines(path);
+            File.WriteAllLines(path, lines.Skip(Math.Max(0, lines.Length - TrimRetainLines)));
+        }
     }
 }

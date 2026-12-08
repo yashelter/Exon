@@ -150,6 +150,116 @@ public sealed class SmartQueueSelectorTests
         Assert.True(sw.ElapsedMilliseconds < 150, $"Expected fast SIMD selection, took {sw.ElapsedMilliseconds} ms");
     }
 
+    [Fact]
+    public void ExcludedTrackIds_PreventsTailDuplication()
+    {
+        var candidates = new List<TrackDescriptor>();
+        var profiles = new Dictionary<string, TrackAudioProfile>();
+        for (int i = 0; i < 15; i++)
+        {
+            var tr = MakeTrack($"ex{i}", $"Artist {i}", 120f);
+            candidates.Add(tr);
+            profiles[tr.Id] = MakeBasisProfile(0, 1, 0.05f * i, 120f);
+        }
+
+        var selector = new SmartQueueSelector();
+        selector.SeedFromAnchorTrack(candidates[0], profiles[candidates[0].Id]);
+
+        var excluded = new HashSet<string>(StringComparer.Ordinal)
+        {
+            candidates[1].Id,
+            candidates[2].Id,
+            candidates[3].Id
+        };
+
+        var next = selector.SelectNextTracks(candidates, profiles, null, candidates[0], count: 8, deterministicSeed: 11, excludedTrackIds: excluded);
+        Assert.Equal(8, next.Count);
+        Assert.DoesNotContain(next, t => excluded.Contains(t.Id));
+    }
+
+    [Fact]
+    public void HydrateFromHistory_AndLru_PreventsImmediateRepeatAfterRestart()
+    {
+        var candidates = new List<TrackDescriptor>();
+        var profiles = new Dictionary<string, TrackAudioProfile>();
+        for (int i = 0; i < 70; i++)
+        {
+            var tr = MakeTrack($"h{i}", $"Artist {i}", 120f);
+            candidates.Add(tr);
+            profiles[tr.Id] = MakeBasisProfile(0, 1, 0.01f * i, 120f);
+        }
+
+        var selector = new SmartQueueSelector();
+        // Hydrate 20 recently played tracks from persisted queue
+        var recentHistory = candidates.Take(20).ToList();
+        selector.HydrateFromHistory(recentHistory, profiles, recentHistory[^1]);
+
+        var next = selector.SelectNextTracks(candidates, profiles, null, recentHistory[^1], count: 15, deterministicSeed: 5);
+        Assert.Equal(15, next.Count);
+        var recentIds = recentHistory.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        Assert.DoesNotContain(next, t => recentIds.Contains(t.Id));
+    }
+
+    [Fact]
+    public void TimeBasedRecencyDecay_PenalizesRecentlyPlayedTracksFromDb()
+    {
+        var candidates = new List<TrackDescriptor>();
+        var profiles = new Dictionary<string, TrackAudioProfile>();
+        var affinities = new Dictionary<string, UserTrackAffinity>();
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        for (int i = 0; i < 10; i++)
+        {
+            var tr = MakeTrack($"t{i}", $"Artist {i}", 120f);
+            candidates.Add(tr);
+            profiles[tr.Id] = MakeBasisProfile(0, 1, 0.02f * i, 120f);
+        }
+
+        // Mark t1..t4 as played 30 minutes ago in persisted affinity
+        for (int i = 1; i <= 4; i++)
+        {
+            affinities[candidates[i].Id] = new UserTrackAffinity(
+                candidates[i].Id,
+                CompletedPlays: 5,
+                EarlySkips: 0,
+                EmaCompletionRatio: 1.0f,
+                LastPlayedUnix: nowUnix - 1800);
+        }
+
+        var selector = new SmartQueueSelector();
+        selector.SeedFromAnchorTrack(candidates[0], profiles[candidates[0].Id]);
+        var next = selector.SelectNextTracks(candidates, profiles, affinities, candidates[0], count: 5, deterministicSeed: 9);
+
+        // Fresh tracks t5..t9 should outrank recently played t1..t4
+        var freshIds = candidates.Skip(5).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        Assert.All(next, t => Assert.Contains(t.Id, freshIds));
+    }
+
+    [Fact]
+    public void SoftmaxSampling_ProducesVariedSelectionsAcrossDifferentSeeds()
+    {
+        var candidates = new List<TrackDescriptor>();
+        var profiles = new Dictionary<string, TrackAudioProfile>();
+        for (int i = 0; i < 30; i++)
+        {
+            var tr = MakeTrack($"s{i}", $"Artist {i}", 120f);
+            candidates.Add(tr);
+            profiles[tr.Id] = MakeBasisProfile(0, 1, 0.01f * i, 120f);
+        }
+
+        var selector = new SmartQueueSelector();
+        selector.SeedFromAnchorTrack(candidates[0], profiles[candidates[0].Id]);
+
+        var run1 = selector.SelectNextTracks(candidates, profiles, null, candidates[0], count: 10, deterministicSeed: 101)
+            .Select(t => t.Id).ToList();
+        var run2 = selector.SelectNextTracks(candidates, profiles, null, candidates[0], count: 10, deterministicSeed: 202)
+            .Select(t => t.Id).ToList();
+
+        Assert.Equal(10, run1.Count);
+        Assert.Equal(10, run2.Count);
+        Assert.False(run1.SequenceEqual(run2), "Softmax Top-K sampling should vary track order across seeds.");
+    }
+
     private static TrackDescriptor MakeTrack(string extId, string artist, float bpm) => new(
         Id: TrackDescriptor.MakeId(MediaSection.Navidrome, extId),
         Section: MediaSection.Navidrome,

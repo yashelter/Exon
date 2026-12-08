@@ -1,0 +1,2596 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Exon Mobile UI — Сравнение концептов дизайна</title>
+<style>
+  :root {
+    --page-bg: #07090d;
+    --panel-bg: #10151e;
+    --panel-border: rgba(255,255,255,0.08);
+    --text-main: #f1f5f9;
+    --text-sub: #94a3b8;
+    --sky: #38bdf8;
+    --violet: #a78bfa;
+    --emerald: #34d399;
+    --rose: #ff4d6d;
+    --amber: #fbbf24;
+    --phone-w: 368px;
+    --phone-h: 778px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background:
+      radial-gradient(900px 500px at 15% -10%, rgba(56,189,248,0.09), transparent 60%),
+      radial-gradient(900px 500px at 85% -10%, rgba(167,139,250,0.08), transparent 60%),
+      var(--page-bg);
+    color: var(--text-main);
+    min-height: 100vh;
+    padding-bottom: 64px;
+  }
+
+  /* ── Top Showcase Control Bar ─────────────────────────────── */
+  .workbench-header {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: rgba(11, 15, 22, 0.86);
+    backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--panel-border);
+    padding: 14px 24px;
+  }
+  .workbench-inner {
+    max-width: 1560px;
+    margin: 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 20px;
+  }
+  .brand-block {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-logo {
+    width: 36px; height: 36px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #38bdf8, #818cf8 55%, #34d399);
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 16px; color: #05070a;
+    box-shadow: 0 4px 18px rgba(56,189,248,0.3);
+  }
+  .brand-title h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand-title p { font-size: 12px; color: var(--text-sub); margin-top: 1px; }
+
+  .toolbar-groups {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .seg-group {
+    display: inline-flex;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 11px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-sub);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.18s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .seg-btn:hover { color: var(--text-main); background: rgba(255,255,255,0.05); }
+  .seg-btn.active {
+    background: rgba(255,255,255,0.13);
+    color: #fff;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+  }
+  .seg-btn.toggle-on {
+    background: rgba(244, 63, 94, 0.2);
+    color: #fda4af;
+    border: 1px solid rgba(244, 63, 94, 0.35);
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; display: inline-block;
+  }
+
+  /* ── Stage & Grid ─────────────────────────────────────────── */
+  .stage {
+    max-width: 1580px;
+    margin: 26px auto 0;
+    padding: 0 22px;
+  }
+  .hint-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 22px;
+    padding: 11px 16px;
+    border-radius: 12px;
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.18);
+    font-size: 12.5px;
+    color: #cbd5e1;
+  }
+  .hint-strip strong { color: #fff; }
+
+  .concepts-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(368px, 1fr));
+    gap: 28px;
+    align-items: start;
+    justify-items: center;
+  }
+  .concepts-grid.with-current {
+    grid-template-columns: repeat(4, minmax(348px, 1fr));
+    gap: 20px;
+  }
+  @media (max-width: 1480px) {
+    .concepts-grid.with-current { grid-template-columns: repeat(2, minmax(368px, 1fr)); }
+  }
+  @media (max-width: 1220px) {
+    .concepts-grid { grid-template-columns: repeat(2, minmax(368px, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .concepts-grid, .concepts-grid.with-current { grid-template-columns: 1fr; }
+  }
+
+  .concept-column {
+    width: 100%;
+    max-width: 396px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .concept-meta {
+    width: var(--phone-w);
+    margin-bottom: 14px;
+    padding: 13px 15px;
+    border-radius: 14px;
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+  }
+  .concept-meta-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+  }
+  .concept-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 3px 8px;
+    border-radius: 999px;
+  }
+  .badge-legacy { background: rgba(244,63,94,0.16); color: #fda4af; }
+  .badge-v1 { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+  .badge-v2 { background: rgba(167,139,250,0.18); color: #ddd6fe; }
+  .badge-v3 { background: rgba(52,211,153,0.16); color: #6ee7b7; }
+  .concept-meta h2 { font-size: 15.5px; font-weight: 700; color: #fff; }
+  .concept-meta p { font-size: 12px; color: var(--text-sub); line-height: 1.45; margin-top: 4px; }
+  .concept-tags {
+    display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px;
+  }
+  .concept-tags span {
+    font-size: 10.5px;
+    color: #cbd5e1;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.07);
+    padding: 2px 7px;
+    border-radius: 6px;
+  }
+
+  /* ── Android Phone Hardware Frame ─────────────────────────── */
+  .phone-bezel {
+    width: var(--phone-w);
+    height: var(--phone-h);
+    border-radius: 44px;
+    padding: 10px;
+    background: linear-gradient(145deg, #272e3a, #12161f 45%, #1e2530);
+    box-shadow:
+      0 26px 65px rgba(0,0,0,0.72),
+      0 0 0 1px rgba(255,255,255,0.11),
+      inset 0 0 0 1px rgba(255,255,255,0.06);
+    position: relative;
+  }
+  .phone-screen {
+    width: 100%;
+    height: 100%;
+    border-radius: 35px;
+    overflow: hidden;
+    position: relative;
+    background: #080b10;
+    display: flex;
+    flex-direction: column;
+    user-select: none;
+  }
+
+  /* Android Status Bar + Punch-hole Camera */
+  .android-statusbar {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 36px;
+    padding: 0 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 50;
+    pointer-events: none;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: rgba(255,255,255,0.9);
+  }
+  .camera-punch {
+    position: absolute;
+    top: 9px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 38% 35%, #1f2937 0%, #06080c 58%, #000 100%);
+    box-shadow: 0 0 0 2px #000, inset 0 0 4px rgba(56,189,248,0.22);
+    z-index: 60;
+    pointer-events: none;
+  }
+  .status-icons {
+    display: flex; align-items: center; gap: 6px; font-size: 10.5px; opacity: 0.9;
+  }
+
+  /* Android Bottom Gesture Pill */
+  .android-gesture-bar {
+    position: absolute;
+    bottom: 0; left: 0; right: 0;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    pointer-events: none;
+  }
+  .android-gesture-bar::after {
+    content: "";
+    width: 112px;
+    height: 4px;
+    border-radius: 99px;
+    background: rgba(255,255,255,0.32);
+  }
+
+  /* Safe-area Cutout Visualizer Overlay */
+  .insets-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 45;
+    display: none;
+  }
+  body.show-insets .insets-overlay { display: block; }
+  .inset-top-zone {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 40px;
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(244,63,94,0.24),
+      rgba(244,63,94,0.24) 6px,
+      rgba(244,63,94,0.08) 6px,
+      rgba(244,63,94,0.08) 12px
+    );
+    border-bottom: 1.5px dashed #fb7185;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    padding: 2px 10px;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fda4af;
+    letter-spacing: 0.04em;
+  }
+  .inset-bottom-zone {
+    position: absolute;
+    bottom: 0; left: 0; right: 0;
+    height: 22px;
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(56,189,248,0.22),
+      rgba(56,189,248,0.22) 6px,
+      rgba(56,189,248,0.06) 6px,
+      rgba(56,189,248,0.06) 12px
+    );
+    border-top: 1.5px dashed #38bdf8;
+    display: flex;
+    align-items: flex-start;
+    justify-content: flex-end;
+    padding: 1px 10px;
+    font-size: 8.5px;
+    font-weight: 700;
+    color: #7dd3fc;
+  }
+
+  /* Shared Utility Elements inside Phones */
+  .app-viewport {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .scroll-list {
+    flex: 1;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .scroll-list::-webkit-scrollbar { display: none; }
+
+  .svg-ic {
+    width: 18px; height: 18px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+  .svg-ic.sm { width: 15px; height: 15px; }
+  .svg-ic.lg { width: 22px; height: 22px; }
+  .svg-ic.fill { fill: currentColor; stroke: none; }
+
+  /* Procedural Cover Art Thumbnails */
+  .cover {
+    position: relative;
+    overflow: hidden;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    color: rgba(255,255,255,0.92);
+    letter-spacing: -0.03em;
+  }
+  .cover::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at 25% 20%, rgba(255,255,255,0.24), transparent 55%),
+                linear-gradient(180deg, transparent 50%, rgba(0,0,0,0.35));
+    pointer-events: none;
+  }
+  .cover-ring {
+    width: 54%; height: 54%;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.28);
+    display: grid; place-items: center;
+    background: rgba(0,0,0,0.18);
+    backdrop-filter: blur(2px);
+    z-index: 1;
+    font-size: 11px;
+  }
+
+  /* Animated Equalizer Bars for active playing track */
+  .eq-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+  }
+  .eq-bars i {
+    display: block;
+    width: 2.5px;
+    border-radius: 2px;
+    background: currentColor;
+    animation: eqBounce 0.9s ease-in-out infinite alternate;
+  }
+  .eq-bars i:nth-child(1) { height: 5px; animation-delay: 0s; }
+  .eq-bars i:nth-child(2) { height: 11px; animation-delay: 0.25s; }
+  .eq-bars i:nth-child(3) { height: 7px; animation-delay: 0.5s; }
+  .paused .eq-bars i { animation-play-state: paused; height: 4px !important; }
+  @keyframes eqBounce {
+    0% { transform: scaleY(0.35); }
+    100% { transform: scaleY(1); }
+  }
+
+  /* Interactive Waveform Canvas */
+  .waveform-wrap {
+    position: relative;
+    width: 100%;
+    cursor: pointer;
+    touch-action: none;
+  }
+  .waveform-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* Full Player Slide-up Overlay */
+  .full-player-sheet {
+    position: absolute;
+    inset: 0;
+    z-index: 35;
+    display: flex;
+    flex-direction: column;
+    transform: translateY(104%);
+    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+    overflow: hidden;
+  }
+  .full-player-sheet.open {
+    transform: translateY(0);
+  }
+
+  /* YouTube 16:9 Video Mockup inside Player */
+  .yt-video-stage {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border-radius: 16px;
+    overflow: hidden;
+    background: linear-gradient(135deg, #06281e, #0d1b2a 55%, #18122b);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border: 1px solid rgba(52,211,153,0.28);
+    box-shadow: 0 12px 30px rgba(0,0,0,0.55);
+  }
+  .yt-video-stage .yt-scene {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(circle at 70% 35%, rgba(52,211,153,0.3), transparent 45%),
+      radial-gradient(circle at 22% 75%, rgba(56,189,248,0.22), transparent 50%);
+    pointer-events: none;
+  }
+  .yt-video-pills {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .yt-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 3px 7px;
+    border-radius: 6px;
+    background: rgba(0,0,0,0.62);
+    backdrop-filter: blur(8px);
+    color: #e2e8f0;
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+  .yt-center-badge {
+    position: relative;
+    z-index: 2;
+    align-self: center;
+    font-size: 11px;
+    color: rgba(255,255,255,0.75);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(0,0,0,0.45);
+    padding: 5px 11px;
+    border-radius: 99px;
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     LEGACY ("СЕЙЧАС / ДО") — Accurate recreation of MainActivity.cs
+     ═══════════════════════════════════════════════════════════ */
+  .theme-legacy { background: #0B0F14; color: #F1F5F9; }
+  .legacy-top {
+    /* INTENTIONALLY NO TOP INSET — reproduces the exact camera collision bug */
+    padding: 8px 8px 6px;
+    background: #131A24;
+    display: flex;
+    gap: 5px;
+  }
+  .legacy-pill {
+    flex: 1;
+    height: 36px;
+    border-radius: 11px;
+    border: none;
+    background: #1C2533;
+    color: #F1F5F9;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .legacy-pill.active { background: var(--accent); color: #0B0F14; }
+  .legacy-sub {
+    padding: 6px 8px;
+    display: flex;
+    gap: 4px;
+  }
+  .legacy-tab {
+    flex: 1;
+    height: 34px;
+    border-radius: 10px;
+    border: none;
+    background: #131A24;
+    color: #F1F5F9;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .legacy-tab.active { background: var(--accent); color: #0B0F14; font-weight: 700; }
+  .legacy-actions {
+    padding: 2px 8px 6px;
+    display: flex;
+    gap: 5px;
+  }
+  .legacy-search {
+    flex: 1;
+    height: 34px;
+    border-radius: 9px;
+    background: #131A24;
+    border: none;
+    color: #94A3B8;
+    font-size: 11.5px;
+    padding: 0 10px;
+    display: flex; align-items: center;
+  }
+  .legacy-chip {
+    height: 34px;
+    padding: 0 9px;
+    border-radius: 10px;
+    background: #1C2533;
+    color: #F1F5F9;
+    border: none;
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+  .legacy-row {
+    display: flex;
+    align-items: center;
+    padding: 9px 12px;
+    gap: 8px;
+    cursor: pointer;
+  }
+  .legacy-row-title { font-size: 13.5px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .legacy-row-sub { font-size: 10.8px; color: #94A3B8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .legacy-mini {
+    background: #1C2533;
+    padding: 10px 10px 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .legacy-bug-callout {
+    position: absolute;
+    top: 36px;
+    left: 12px;
+    right: 12px;
+    z-index: 46;
+    background: rgba(244,63,94,0.92);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 7px;
+    text-align: center;
+    pointer-events: none;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+  }
+  .legacy-full {
+    background: #0B0F14;
+    padding: 10px 16px 18px; /* No top inset -> hits camera */
+  }
+  .legacy-blank-art {
+    flex: 1;
+    margin: 14px 0;
+    border-radius: 16px;
+    background: #131A24;
+    display: grid;
+    place-items: center;
+    color: #475569;
+    font-size: 11px;
+    text-align: center;
+    padding: 16px;
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     CONCEPT 1: "OBSIDIAN STUDIO" (Spotify × Plexamp AMOLED)
+     ═══════════════════════════════════════════════════════════ */
+  .theme-c1 { background: #070A0F; color: #F8FAFC; }
+
+  .c1-header {
+    padding: 46px 16px 10px; /* 36px status/cutout + 10px safe breathing room */
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .c1-title-wrap { display: flex; flex-direction: column; min-width: 0; }
+  .c1-kicker {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+    display: flex; align-items: center; gap: 5px;
+  }
+  .c1-title {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+  }
+  .c1-icon-actions { display: flex; gap: 8px; }
+  .c1-icon-btn {
+    width: 36px; height: 36px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.08);
+    background: rgba(255,255,255,0.05);
+    color: #e2e8f0;
+    display: grid; place-items: center;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .c1-icon-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+
+  .c1-search-bar {
+    margin: 0 16px 10px;
+    height: 36px;
+    border-radius: 10px;
+    background: #121822;
+    border: 1px solid rgba(255,255,255,0.07);
+    padding: 0 11px;
+    display: none;
+    align-items: center;
+    gap: 8px;
+  }
+  .c1-search-bar.open { display: flex; }
+  .c1-search-bar input {
+    background: transparent;
+    border: none;
+    outline: none;
+    color: #fff;
+    font-size: 12.5px;
+    width: 100%;
+  }
+
+  .c1-chips-row {
+    padding: 0 16px 10px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .c1-chips-row::-webkit-scrollbar { display: none; }
+  .c1-chip {
+    border: 1px solid rgba(255,255,255,0.08);
+    background: #121822;
+    color: #cbd5e1;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.16s ease;
+  }
+  .c1-chip.active {
+    background: var(--accent);
+    color: #05080d;
+    border-color: transparent;
+    font-weight: 700;
+  }
+
+  .c1-hero-card {
+    margin: 2px 16px 10px;
+    padding: 13px 14px;
+    border-radius: 16px;
+    background: linear-gradient(125deg, color-mix(in srgb, var(--accent) 22%, #111827), #0e1420 75%);
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+  }
+  .c1-hero-card::before {
+    content: "";
+    position: absolute;
+    right: -18px; top: -18px;
+    width: 96px; height: 96px;
+    border-radius: 50%;
+    background: radial-gradient(circle, color-mix(in srgb, var(--accent) 35%, transparent), transparent 70%);
+    pointer-events: none;
+  }
+  .c1-hero-text h3 { font-size: 13.5px; font-weight: 700; color: #fff; }
+  .c1-hero-text p { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+  .c1-hero-play {
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #06090f;
+    border: none;
+    display: grid; place-items: center;
+    flex-shrink: 0;
+    box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 38%, transparent);
+    cursor: pointer;
+  }
+
+  .c1-track {
+    display: flex;
+    align-items: center;
+    padding: 8px 14px 8px 16px;
+    gap: 11px;
+    cursor: pointer;
+    transition: background 0.14s ease;
+  }
+  .c1-track:hover { background: rgba(255,255,255,0.035); }
+  .c1-track.playing { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .c1-cover { width: 46px; height: 46px; border-radius: 10px; }
+  .c1-track-info { flex: 1; min-width: 0; }
+  .c1-track-title {
+    font-size: 13.5px; font-weight: 650; color: #f8fafc;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .c1-track.playing .c1-track-title { color: var(--accent); }
+  .c1-track-sub {
+    font-size: 11px; color: #94a3b8; margin-top: 2.5px;
+    display: flex; align-items: center; gap: 5px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .micro-badge {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1.5px 5px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.08);
+    color: #cbd5e1;
+    letter-spacing: 0.02em;
+    flex-shrink: 0;
+  }
+  .micro-badge.hires {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+  .micro-badge.off {
+    background: rgba(52,211,153,0.16);
+    color: #6ee7b7;
+  }
+  .row-action-btn {
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: #64748b;
+    display: grid; place-items: center;
+    cursor: pointer;
+  }
+  .row-action-btn:hover { background: rgba(255,255,255,0.08); color: #e2e8f0; }
+  .row-action-btn.liked { color: var(--rose); }
+
+  /* C1 Floating Mini-Player + Bottom Navigation */
+  .c1-bottom-stack {
+    padding: 6px 10px 22px; /* bottom 22px clears Android gesture pill */
+    background: linear-gradient(180deg, rgba(7,10,15,0) 0%, rgba(7,10,15,0.96) 22%, #070a0f 100%);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .c1-mini {
+    background: #141c28;
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 15px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  .c1-mini-progress {
+    position: absolute;
+    left: 10px; right: 10px; bottom: 0;
+    height: 2.5px;
+    background: rgba(255,255,255,0.1);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .c1-mini-progress > i {
+    display: block; height: 100%;
+    background: var(--accent);
+    border-radius: 99px;
+  }
+  .c1-mini-cover { width: 40px; height: 40px; border-radius: 9px; }
+  .c1-mini-text { flex: 1; min-width: 0; }
+  .c1-mini-title { font-size: 12.8px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .c1-mini-sub { font-size: 10.5px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+  .c1-mini-btn {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: none; background: rgba(255,255,255,0.07); color: #fff;
+    display: grid; place-items: center; cursor: pointer;
+  }
+  .c1-mini-btn.primary { background: var(--accent); color: #05080d; }
+
+  .c1-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 4px 4px 0;
+  }
+  .c1-nav-item {
+    border: none; background: transparent;
+    color: #64748b;
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    padding: 5px 4px;
+    cursor: pointer;
+    font-size: 10.5px;
+    font-weight: 600;
+    transition: color 0.16s ease;
+  }
+  .c1-nav-pill {
+    width: 52px; height: 28px;
+    border-radius: 99px;
+    display: grid; place-items: center;
+    transition: all 0.2s ease;
+  }
+  .c1-nav-item.active { color: #fff; }
+  .c1-nav-item.active .c1-nav-pill {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--accent);
+  }
+
+  /* C1 Full Player */
+  .c1-full {
+    background:
+      radial-gradient(280px 260px at 50% 24%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 72%),
+      linear-gradient(180deg, #0d1420 0%, #070a0f 58%, #05070a 100%);
+    padding: 44px 20px 28px; /* Top safe area clears punch-hole camera! */
+    justify-content: space-between;
+  }
+  .fp-handle {
+    width: 36px; height: 4px; border-radius: 99px;
+    background: rgba(255,255,255,0.22);
+    margin: 0 auto 8px;
+  }
+  .fp-topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .fp-icon-btn {
+    width: 36px; height: 36px; border-radius: 50%;
+    border: none; background: rgba(255,255,255,0.07);
+    color: #e2e8f0; display: grid; place-items: center; cursor: pointer;
+  }
+  .fp-pill-btn {
+    height: 30px; padding: 0 10px; border-radius: 99px;
+    border: 1px solid rgba(255,255,255,0.1);
+    background: rgba(255,255,255,0.06);
+    color: #e2e8f0; font-size: 11px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  }
+  .fp-pill-btn.active {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    color: var(--accent);
+  }
+  .fp-source-label {
+    text-align: center;
+    flex: 1;
+    min-width: 0;
+  }
+  .fp-source-label small {
+    display: block; font-size: 9px; letter-spacing: 0.09em; text-transform: uppercase; color: #94a3b8;
+  }
+  .fp-source-label span {
+    font-size: 12px; font-weight: 700; color: #f8fafc;
+  }
+  .c1-art-box {
+    width: 248px; height: 248px;
+    margin: 8px auto;
+    border-radius: 22px;
+    box-shadow: 0 22px 46px rgba(0,0,0,0.65), 0 0 0 1px rgba(255,255,255,0.1);
+  }
+  .fp-meta-row {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  }
+  .fp-track-title { font-size: 19px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.2; }
+  .fp-track-artist { font-size: 13px; color: #94a3b8; margin-top: 3px; }
+  .fp-telemetry {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
+  }
+  .fp-tele-pill {
+    font-size: 10px; font-weight: 700;
+    padding: 3px 7px; border-radius: 6px;
+    background: rgba(255,255,255,0.06);
+    color: #cbd5e1;
+  }
+  .fp-tele-pill.accent {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+  .fp-times {
+    display: flex; justify-content: space-between;
+    font-size: 10.5px; font-weight: 600; color: #94a3b8;
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .fp-transport {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 4px;
+  }
+  .fp-ctrl {
+    width: 42px; height: 42px; border-radius: 50%;
+    border: none; background: transparent; color: #cbd5e1;
+    display: grid; place-items: center; cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .fp-ctrl:hover { background: rgba(255,255,255,0.08); color: #fff; }
+  .fp-ctrl.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .fp-play-big {
+    width: 62px; height: 62px; border-radius: 50%;
+    border: none; background: #fff; color: #05080d;
+    display: grid; place-items: center; cursor: pointer;
+    box-shadow: 0 10px 26px rgba(255,255,255,0.2);
+    transition: transform 0.14s ease;
+  }
+  .fp-play-big:active { transform: scale(0.94); }
+  .fp-util-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255,255,255,0.06);
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     CONCEPT 2: "PRISM GLASS" (Apple Music × Symfonium)
+     ═══════════════════════════════════════════════════════════ */
+  .theme-c2 {
+    background:
+      radial-gradient(260px 220px at 85% 6%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 68%),
+      #050609;
+    color: #fff;
+  }
+  .c2-header {
+    padding: 48px 18px 12px; /* Generous safe inset below punch-hole */
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+  .c2-header h1 {
+    font-size: 26px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.05;
+  }
+  .c2-header-sub {
+    font-size: 11px; color: #94a3b8; margin-top: 3px;
+  }
+  .c2-glass-btn {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.12);
+    background: rgba(255,255,255,0.08);
+    backdrop-filter: blur(12px);
+    color: #f8fafc;
+    display: grid; place-items: center;
+    cursor: pointer;
+  }
+
+  .c2-quick-grid {
+    padding: 0 18px 12px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .c2-qcard {
+    padding: 11px 12px;
+    border-radius: 15px;
+    border: 1px solid rgba(255,255,255,0.09);
+    background: rgba(255,255,255,0.05);
+    backdrop-filter: blur(10px);
+    cursor: pointer;
+    text-align: left;
+    color: #fff;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: all 0.16s ease;
+  }
+  .c2-qcard.active {
+    background: color-mix(in srgb, var(--accent) 20%, rgba(255,255,255,0.05));
+    border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  }
+  .c2-qcard.wave {
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 34%, #111827), rgba(255,255,255,0.06));
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  }
+  .c2-qcard-top {
+    display: flex; align-items: center; justify-content: space-between;
+    color: var(--accent);
+  }
+  .c2-qcard strong { font-size: 12.5px; font-weight: 700; }
+  .c2-qcard span { font-size: 10px; color: #94a3b8; }
+
+  .c2-section-heading {
+    padding: 4px 18px 6px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 700; color: #94a3b8;
+  }
+  .c2-track {
+    display: flex; align-items: center;
+    padding: 7px 14px 7px 18px;
+    gap: 11px;
+    cursor: pointer;
+    position: relative;
+  }
+  .c2-track::after {
+    content: "";
+    position: absolute;
+    left: 74px; right: 18px; bottom: 0;
+    height: 1px;
+    background: rgba(255,255,255,0.05);
+  }
+  .c2-track.playing { background: rgba(255,255,255,0.04); }
+  .c2-cover { width: 44px; height: 44px; border-radius: 11px; }
+
+  /* C2 Floating Liquid-Glass Mini + Capsule Dock */
+  .c2-floating-footer {
+    position: absolute;
+    left: 12px; right: 12px; bottom: 22px;
+    z-index: 20;
+    display: flex; flex-direction: column; gap: 8px;
+    pointer-events: none;
+  }
+  .c2-floating-footer > * { pointer-events: auto; }
+  .c2-mini-glass {
+    background: rgba(24, 30, 42, 0.82);
+    backdrop-filter: blur(22px);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 18px;
+    padding: 7px 10px;
+    display: flex; align-items: center; gap: 10px;
+    cursor: pointer;
+    box-shadow: 0 14px 32px rgba(0,0,0,0.62);
+  }
+  .c2-capsule-nav {
+    align-self: center;
+    background: rgba(18, 22, 31, 0.88);
+    backdrop-filter: blur(22px);
+    border: 1px solid rgba(255,255,255,0.13);
+    border-radius: 999px;
+    padding: 4px;
+    display: flex;
+    gap: 3px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.65);
+  }
+  .c2-cap-btn {
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-weight: 650;
+    padding: 7px 14px;
+    border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .c2-cap-btn.active {
+    background: rgba(255,255,255,0.15);
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12);
+  }
+  .c2-cap-btn.active .cap-dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .cap-dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; }
+
+  /* C2 Full Player (Vibrant Ambient Mesh Glass) */
+  .c2-full {
+    background:
+      radial-gradient(300px 300px at 20% 18%, color-mix(in srgb, var(--accent) 44%, transparent), transparent 65%),
+      radial-gradient(280px 320px at 85% 78%, rgba(129, 140, 248, 0.28), transparent 65%),
+      #07090f;
+    padding: 46px 22px 28px;
+    justify-content: space-between;
+  }
+  .c2-art-hero {
+    width: 268px; height: 268px;
+    margin: 6px auto;
+    border-radius: 26px;
+    box-shadow: 0 28px 56px rgba(0,0,0,0.65), 0 0 0 1px rgba(255,255,255,0.16);
+    transition: transform 0.35s cubic-bezier(0.22,1,0.36,1);
+  }
+  .c2-full.paused-art .c2-art-hero { transform: scale(0.92); }
+  .c2-glass-dock {
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    padding: 7px 10px;
+    border-radius: 18px;
+    background: rgba(255,255,255,0.08);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+
+  /* ═══════════════════════════════════════════════════════════
+     CONCEPT 3: "HI-RES DECK" (Poweramp × Audiophile Precision)
+     ═══════════════════════════════════════════════════════════ */
+  .theme-c3 {
+    background: #000000; /* Pure OLED Zero-Power Black */
+    color: #F8FAFC;
+  }
+  .c3-safe-header {
+    padding: 44px 14px 8px; /* 44px cleanly clears Android status bar + punch-hole! */
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    background: #05070a;
+  }
+  .c3-top-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 9px;
+  }
+  .c3-brand-mono {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .c3-engine-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2.5px 6px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  .c3-section-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
+    background: #0b0f16;
+    padding: 3px;
+    border-radius: 11px;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .c3-sec-btn {
+    height: 32px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .c3-sec-btn.active {
+    background: #151d29;
+    color: #fff;
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+  .c3-toolbar {
+    padding: 8px 14px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .c3-subtab {
+    border: 1px solid rgba(255,255,255,0.09);
+    background: #0b0f16;
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .c3-subtab.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .c3-wave-btn {
+    margin-left: auto;
+    border: none;
+    background: var(--accent);
+    color: #000;
+    font-size: 10.5px;
+    font-weight: 800;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+    white-space: nowrap;
+  }
+
+  .c3-track {
+    display: flex; align-items: center;
+    padding: 8px 12px 8px 14px;
+    gap: 10px;
+    border-bottom: 1px solid rgba(255,255,255,0.045);
+    cursor: pointer;
+  }
+  .c3-track.playing {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 14%, transparent), transparent 75%);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .c3-cover { width: 42px; height: 42px; border-radius: 7px; }
+  .c3-mono-meta {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.8px;
+    color: #94a3b8;
+    margin-top: 2px;
+    display: flex; align-items: center; gap: 6px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .c3-mono-meta b { color: var(--accent); font-weight: 700; }
+
+  /* C3 Mini-Deck with built-in mini waveform */
+  .c3-mini-deck {
+    background: #0a0e14;
+    border-top: 1px solid rgba(255,255,255,0.12);
+    padding: 9px 12px 24px; /* clears gesture pill */
+    cursor: pointer;
+  }
+  .c3-mini-top {
+    display: flex; align-items: center; gap: 10px;
+  }
+  .c3-mini-wave-strip {
+    margin-top: 7px;
+    height: 18px;
+    width: 100%;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  /* C3 Full Player (Audiophile OLED Deck) */
+  .c3-full {
+    background: #000000;
+    padding: 44px 18px 26px;
+    justify-content: space-between;
+  }
+  .c3-signal-chain {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px;
+    color: var(--accent);
+    background: #0a0f16;
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 8px;
+    padding: 6px 10px;
+    display: flex; align-items: center; justify-content: space-between;
+    margin: 6px 0;
+  }
+  .c3-art-frame {
+    position: relative;
+    width: 224px; height: 224px;
+    margin: 4px auto;
+    border-radius: 14px;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 18px 40px rgba(0,0,0,0.8);
+  }
+  .c3-art-corner {
+    position: absolute;
+    bottom: 8px; right: 8px;
+    z-index: 3;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(0,0,0,0.78);
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.16);
+  }
+  .c3-deck-box {
+    background: #090d13;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 14px;
+    padding: 10px 12px;
+  }
+  .c3-tactile-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .c3-tactile-btn {
+    height: 44px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.09);
+    background: #0e141d;
+    color: #e2e8f0;
+    display: grid; place-items: center;
+    cursor: pointer;
+  }
+  .c3-tactile-btn.play {
+    background: var(--accent);
+    color: #000;
+    border-color: transparent;
+  }
+  .c3-tactile-btn.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  /* ── Comparison Matrix & Implementation Notes ─────────────── */
+  .notes-section {
+    max-width: 1220px;
+    margin: 44px auto 0;
+    padding: 0 22px;
+  }
+  .notes-card {
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 18px;
+    padding: 22px 24px;
+  }
+  .notes-card h3 { font-size: 16px; margin-bottom: 14px; }
+  .compare-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .compare-table th, .compare-table td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    vertical-align: top;
+  }
+  .compare-table th { color: #94a3b8; font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .compare-table td { color: #e2e8f0; line-height: 1.45; }
+  .fix-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 14px;
+    margin-top: 18px;
+  }
+  .fix-item {
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 12px;
+    padding: 13px 14px;
+  }
+  .fix-item strong { display: block; font-size: 13px; margin-bottom: 5px; color: #fff; }
+  .fix-item p { font-size: 12px; color: #94a3b8; line-height: 1.45; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    background: rgba(255,255,255,0.07);
+    padding: 1.5px 5px;
+    border-radius: 4px;
+    color: #7dd3fc;
+  }
+</style>
+</head>
+<body>
+
+<header class="workbench-header">
+  <div class="workbench-inner">
+    <div class="brand-block">
+      <div class="brand-logo">E</div>
+      <div class="brand-title">
+        <h1>Exon Android — Концепты мобильного UI</h1>
+        <p>Интерактивное сравнение 3 дизайн-направлений + проверка отступов от камерного выреза</p>
+      </div>
+    </div>
+
+    <div class="toolbar-groups">
+      <!-- Global Screen Mode -->
+      <div class="seg-group" id="globalScreenGroup">
+        <button class="seg-btn active" data-screen="library">Библиотека</button>
+        <button class="seg-btn" data-screen="player">Плеер (Full)</button>
+        <button class="seg-btn" data-screen="ytvideo">YouTube Видео</button>
+      </div>
+
+      <!-- Global Section Switcher -->
+      <div class="seg-group" id="globalSectionGroup">
+        <button class="seg-btn active" data-section="navidrome"><span class="dot" style="background:var(--sky)"></span>Navidrome</button>
+        <button class="seg-btn" data-section="local"><span class="dot" style="background:var(--violet)"></span>Локальные</button>
+        <button class="seg-btn" data-section="youtube"><span class="dot" style="background:var(--emerald)"></span>YouTube</button>
+      </div>
+
+      <!-- Overlays / Before-After -->
+      <div class="seg-group">
+        <button class="seg-btn" id="btnToggleLegacy">Показать «До»</button>
+        <button class="seg-btn" id="btnToggleInsets">Зона камеры / Insets</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="stage">
+  <div class="hint-strip">
+    <div>
+      <strong>Все макеты интерактивны:</strong> кликай по трекам, переключай разделы и вкладки, нажимай на мини-плеер чтобы раскрыть <strong>Full Player</strong>, и <strong>тащи ползунок по 160-полосной вейвформе</strong>.
+    </div>
+    <div>
+      Нажми <strong>«Зона камеры / Insets»</strong> и <strong>«Показать «До»»</strong>, чтобы увидеть, как решена проблема выреза камеры.
+    </div>
+  </div>
+
+  <div class="concepts-grid" id="conceptsGrid">
+    <!-- LEGACY ("Before") — toggled via button -->
+    <section class="concept-column" id="colLegacy" style="display:none;">
+      <div class="concept-meta">
+        <div class="concept-meta-head">
+          <h2>Текущий UI («До»)</h2>
+          <span class="concept-badge badge-legacy">MainActivity.cs</span>
+        </div>
+        <p>Нет <code>WindowInsets</code> (кнопки упираются в камеру и статус-бар), 3 ряда кнопок сверху, эмодзи вместо векторных иконок, нет обложек и прогресса в мини-плеере.</p>
+        <div class="concept-tags">
+          <span>Коллизия с камерой</span><span>Нет обложек</span><span>Эмодзи-кнопки</span>
+        </div>
+      </div>
+      <div class="phone-bezel">
+        <div class="phone-screen theme-legacy" id="phone-legacy"></div>
+      </div>
+    </section>
+
+    <!-- CONCEPT 1 -->
+    <section class="concept-column">
+      <div class="concept-meta">
+        <div class="concept-meta-head">
+          <h2>1. Obsidian Studio</h2>
+          <span class="concept-badge badge-v1">Plexamp × Spotify</span>
+        </div>
+        <p><strong>Одной рукой и максимум привычности.</strong> 3 раздела перенесены в нижнюю навигацию (Bottom Bar), чистый верх с безопасным отступом под камерой, карточка Умной волны, обложки, плавающий мини-плеер с полосой прогресса.</p>
+        <div class="concept-tags">
+          <span>Нижняя навигация</span><span>AMOLED + Glow</span><span>Идеально для пальца</span>
+        </div>
+      </div>
+      <div class="phone-bezel">
+        <div class="phone-screen theme-c1" id="phone-c1"></div>
+      </div>
+    </section>
+
+    <!-- CONCEPT 2 -->
+    <section class="concept-column">
+      <div class="concept-meta">
+        <div class="concept-meta-head">
+          <h2>2. Prism Glass</h2>
+          <span class="concept-badge badge-v2">Apple Music × Symfonium</span>
+        </div>
+        <p><strong>Воздух, обложки и «жидкое стекло».</strong> Крупный заголовок ниже выреза, плитки быстрого доступа (Умная волна, Избранное, Плейлисты), парящая капсула разделов поверх контента, полноэкранный градиент из обложки.</p>
+        <div class="concept-tags">
+          <span>Плавающая капсула</span><span>Dynamic Mesh Glow</span><span>Большая обложка</span>
+        </div>
+      </div>
+      <div class="phone-bezel">
+        <div class="phone-screen theme-c2" id="phone-c2"></div>
+      </div>
+    </section>
+
+    <!-- CONCEPT 3 -->
+    <section class="concept-column">
+      <div class="concept-meta">
+        <div class="concept-meta-head">
+          <h2>3. Hi-Res Deck</h2>
+          <span class="concept-badge badge-v3">Poweramp × Audiophile</span>
+        </div>
+        <p><strong>Чистый OLED <code>#000000</code> и телеметрия.</strong> Верхний переключатель разделов сохранён, но аккуратно опущен под камеру; мини-вейвформа прямо в мини-плеере, тракт сигнала (<code>FLAC → RG → DSP</code>) и тактильные клавиши.</p>
+        <div class="concept-tags">
+          <span>Pure #000 OLED</span><span>Мини-вейвформа</span><span>Signal Chain HUD</span>
+        </div>
+      </div>
+      <div class="phone-bezel">
+        <div class="phone-screen theme-c3" id="phone-c3"></div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<section class="notes-section">
+  <div class="notes-card">
+    <h3>Сравнение решений и что именно починим в Android-приложении</h3>
+    <table class="compare-table">
+      <thead>
+        <tr>
+          <th>Критерий</th>
+          <th>1. Obsidian Studio</th>
+          <th>2. Prism Glass</th>
+          <th>3. Hi-Res Deck</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Навигация по 3 разделам</strong></td>
+          <td>Нижний Material 3 Bottom Bar — удобно переключать большим пальцем</td>
+          <td>Плавающая стеклянная капсула внизу + быстрые карточки сверху</td>
+          <td>Компактный сегмент-бар сверху (с отступом от камеры) — максимум высоты под треки</td>
+        </tr>
+        <tr>
+          <td><strong>Отступ от камеры (Cutout)</strong></td>
+          <td><code>statusBars + displayCutout</code> padding + 10dp воздуха над заголовком</td>
+          <td>Большой заголовок (Large Title) с верхним safe-inset 14dp</td>
+          <td>Компактная статус-строка Exon + DSP-бейдж ниже зоны выреза</td>
+        </tr>
+        <tr>
+          <td><strong>Батарея / AMOLED</strong></td>
+          <td>Глубокий <code>#070A0F</code>, минимум перерисовок, 0 blur на списке</td>
+          <td>Тёмный <code>#050609</code>, лёгкий полупрозрачный док и мягкий градиент</td>
+          <td>Абсолютный <code>#000000</code> OLED-чёрный — максимальная экономия экрана</td>
+        </tr>
+        <tr>
+          <td><strong>Сложность реализации в Exon.Android</strong></td>
+          <td>Средняя (нативный AndroidX + Vector Drawables + Glide/LRU обложки)</td>
+          <td>Средняя+ (RenderEffect / градиент-оверлеи + плавающий док)</td>
+          <td>Средняя (нативный Canvas + плотный RecyclerView + моно-телеметрия)</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="fix-grid">
+      <div class="fix-item">
+        <strong>1. Железный фикс камерного блока</strong>
+        <p>Включим <code>WindowCompat.SetDecorFitsSystemWindows(Window, false)</code> и повесим <code>ViewCompat.SetOnApplyWindowInsetsListener</code> на верхние панели (<code>WindowInsetsCompat.Type.StatusBars() | Type.DisplayCutout()</code>) и на нижний бар (<code>Type.NavigationBars()</code>) — кнопки больше никогда не залезут на камеру и системную полоску.</p>
+      </div>
+      <div class="fix-item">
+        <strong>2. Векторные иконки вместо эмодзи</strong>
+        <p>Заменим <code>☁ 📁 ▶ ✨ ⚙ ⌄ ⧉ ⏮ ⏭ ♥</code> на чёткие Android Vector Drawables (<code>ic_*.xml</code>) с единой толщиной линий и ripple-эффектом нажатия.</p>
+      </div>
+      <div class="fix-item">
+        <strong>3. Обложки треков + LRU-кэш</strong>
+        <p><code>TrackDescriptor</code> уже хранит <code>CoverArtIdOrUrl</code>. Подключим лёгкий дисковый+RAM кэш обложек (Subsonic <code>getCoverArt.view</code>, embedded теги для локальных, превью для YouTube) и мягкий фоновый градиент в плеере.</p>
+      </div>
+      <div class="fix-item">
+        <strong>4. Плавный Full Player + Repeat & Queue</strong>
+        <p>Добавим плавную анимацию открытия/свайпа вниз, кнопку повтора (<code>RepeatMode</code> уже есть в контроллере!), просмотр текущей очереди, переключатель <code>ReplayGain</code> и тонкую полосу прогресса на мини-плеере.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+// ── Crisp Lucide-style SVG Icon Bank ──────────────────────────────────────────
+const ICONS = {
+  cloud: `<svg class="svg-ic" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`,
+  folder: `<svg class="svg-ic" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`,
+  youtube: `<svg class="svg-ic" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="5" rx="4"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>`,
+  search: `<svg class="svg-ic sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`,
+  sliders: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`,
+  sparkles: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>`,
+  heart: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>`,
+  heartFill: `<svg class="svg-ic sm fill" viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>`,
+  play: `<svg class="svg-ic fill" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+  pause: `<svg class="svg-ic fill" viewBox="0 0 24 24"><rect x="6" y="4" width="4.5" height="16" rx="1.2"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.2"/></svg>`,
+  next: `<svg class="svg-ic fill" viewBox="0 0 24 24"><polygon points="5 5 15 12 5 19 5 5"/><rect x="16.5" y="5" width="2.5" height="14" rx="1"/></svg>`,
+  prev: `<svg class="svg-ic fill" viewBox="0 0 24 24"><polygon points="19 5 9 12 19 19 19 5"/><rect x="5" y="5" width="2.5" height="14" rx="1"/></svg>`,
+  more: `<svg class="svg-ic sm" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/></svg>`,
+  chevDown: `<svg class="svg-ic" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>`,
+  repeat: `<svg class="svg-ic" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>`,
+  queue: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="M3 6h14"/><path d="M3 12h14"/><path d="M3 18h10"/><polygon points="18 14 22 17 18 20 18 14" fill="currentColor" stroke="none"/></svg>`,
+  pip: `<svg class="svg-ic sm" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2.5"/><rect x="12" y="12" width="7.5" height="5.5" rx="1.2" fill="currentColor" stroke="none"/></svg>`,
+  download: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>`,
+  list: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>`,
+  globe: `<svg class="svg-ic sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>`,
+  music: `<svg class="svg-ic sm" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`
+};
+
+// ── Realistic Sample Library matching Exon.Core.Domain ───────────────────────
+const SECTION_META = {
+  navidrome: {
+    label: 'Navidrome',
+    short: 'Navidrome',
+    accent: '#38BDF8',
+    kicker: 'Direct Play · OpenSubsonic',
+    heroTitle: 'Умная волна · 128D',
+    heroSub: 'SIMD-подбор по звуку, BPM и твоим лайкам',
+    settingsHint: 'Сервер и синхронизация',
+    icon: ICONS.cloud
+  },
+  local: {
+    label: 'Локальные',
+    short: 'Локальные',
+    accent: '#A78BFA',
+    kicker: 'Папки устройства · 0 трафика',
+    heroTitle: 'Волна по папкам',
+    heroSub: 'Локальная вейвформа и ReplayGain без сети',
+    settingsHint: 'Выбор папок устройства',
+    icon: ICONS.folder
+  },
+  youtube: {
+    label: 'YouTube',
+    short: 'YouTube',
+    accent: '#34D399',
+    kicker: 'Фоновый модуль · Кэш 4.2 / 10 ГБ',
+    heroTitle: 'Встроенный браузер YT',
+    heroSub: 'Скачать видео 1080p или только звук Opus',
+    settingsHint: 'Кэш, URL и yt-dlp',
+    icon: ICONS.youtube
+  }
+};
+
+const SAMPLE_DATA = {
+  navidrome: {
+    tracks: [
+      { id: 'n1', title: 'Midnight City (2021 Remaster)', artist: 'M83', album: 'Hurry Up, We\'re Dreaming', dur: 243, badge: 'FLAC 24/96', rg: '-5.4 dB', bpm: 105, offline: true, fav: true, plays: 47, art: 'linear-gradient(135deg,#0284c7,#6366f1 55%,#ec4899)', mono: 'M83', seed: 11 },
+      { id: 'n2', title: 'Resonance', artist: 'HOME', album: 'Odyssey', dur: 212, badge: 'FLAC 16/44.1', rg: '-6.1 dB', bpm: 100, offline: true, fav: true, plays: 83, art: 'linear-gradient(135deg,#f97316,#db2777 55%,#4f46e5)', mono: 'HM', seed: 23 },
+      { id: 'n3', title: 'Instant Crush (feat. Julian Casablancas)', artist: 'Daft Punk', album: 'Random Access Memories', dur: 337, badge: 'FLAC 24/88.2', rg: '-4.2 dB', bpm: 110, offline: false, fav: true, plays: 62, art: 'linear-gradient(135deg,#0f172a,#38bdf8 55%,#f59e0b)', mono: 'DP', seed: 37 },
+      { id: 'n4', title: 'Nightcall', artist: 'Kavinsky', album: 'OutRun', dur: 258, badge: 'FLAC 24/48', rg: '-7.0 dB', bpm: 91, offline: true, fav: false, plays: 29, art: 'linear-gradient(135deg,#dc2626,#7c3aed 65%,#090d16)', mono: 'KV', seed: 41 },
+      { id: 'n5', title: 'Intro', artist: 'The xx', album: 'xx', dur: 127, badge: 'FLAC 16/44.1', rg: '-3.8 dB', bpm: 100, offline: false, fav: false, plays: 19, art: 'linear-gradient(135deg,#1e293b,#64748b 50%,#020617)', mono: 'XX', seed: 53 },
+      { id: 'n6', title: 'Veridis Quo', artist: 'Daft Punk', album: 'Discovery', dur: 345, badge: 'FLAC 24/96', rg: '-5.0 dB', bpm: 109, offline: true, fav: true, plays: 54, art: 'linear-gradient(135deg,#0ea5e9,#10b981 55%,#3b82f6)', mono: 'VQ', seed: 67 }
+    ],
+    playlists: [
+      { id: 'np1', name: 'Ночной синтвейв', count: 38, dur: '2 ч 24 м', offline: true },
+      { id: 'np2', name: 'В дорогу (FLAC Offline)', count: 64, dur: '4 ч 12 м', offline: true },
+      { id: 'np3', name: 'Фокус и код', count: 27, dur: '1 ч 51 м', offline: false }
+    ]
+  },
+  local: {
+    tracks: [
+      { id: 'l1', title: 'Time (OST Inception)', artist: 'Hans Zimmer', album: 'Music/FLAC/OST', dur: 275, badge: 'FLAC 24/96', rg: '-2.9 dB', bpm: 84, offline: true, fav: true, plays: 31, art: 'linear-gradient(135deg,#7c3aed,#2563eb 60%,#0f172a)', mono: 'HZ', seed: 71 },
+      { id: 'l2', title: 'Cornfield Chase', artist: 'Hans Zimmer', album: 'Interstellar Deluxe', dur: 126, badge: 'FLAC 24/48', rg: '-3.1 dB', bpm: 90, offline: true, fav: true, plays: 44, art: 'linear-gradient(135deg,#a855f7,#ec4899 55%,#1e1b4b)', mono: 'CC', seed: 83 },
+      { id: 'l3', title: 'Nuvole Bianche', artist: 'Ludovico Einaudi', album: 'Una Mattina', dur: 357, badge: 'ALAC 16/44.1', rg: '-1.4 dB', bpm: 72, offline: true, fav: false, plays: 16, art: 'linear-gradient(135deg,#6366f1,#38bdf8 60%,#1e293b)', mono: 'LE', seed: 97 },
+      { id: 'l4', title: 'Sunset Lover (Vinyl Rip)', artist: 'Petit Biscuit', album: 'Downloads/HiRes', dur: 238, badge: 'WAV 24/96', rg: '-6.5 dB', bpm: 91, offline: true, fav: true, plays: 22, art: 'linear-gradient(135deg,#f59e0b,#a855f7 60%,#111827)', mono: 'PB', seed: 109 }
+    ],
+    playlists: [
+      { id: 'lp1', name: 'Папка: OST & Instrumental', count: 24, dur: '1 ч 36 м', offline: true },
+      { id: 'lp2', name: 'Винил-рипы 24/96', count: 15, dur: '1 ч 08 м', offline: true }
+    ]
+  },
+  youtube: {
+    tracks: [
+      { id: 'y1', title: 'Как устроен DSP Audio Offload в Android 15', artist: 'LowLevel Audio Lab', album: '1080p + Opus · 412 МБ', dur: 1842, badge: '1080p · OPUS', rg: '-1.2 dB', bpm: 0, offline: true, fav: true, plays: 3, hasVideo: true, art: 'linear-gradient(135deg,#059669,#0284c7 60%,#0f172a)', mono: 'YT', seed: 127 },
+      { id: 'y2', title: 'Synthwave Radio — Beats to Code/Relax [Live Mix]', artist: 'Lofi & Retro', album: 'Только аудио · 128 МБ', dur: 4215, badge: 'OPUS 160k', rg: '-4.0 dB', bpm: 102, offline: true, fav: true, plays: 11, hasVideo: false, art: 'linear-gradient(135deg,#10b981,#7c3aed 60%,#090d16)', mono: 'SW', seed: 139 },
+      { id: 'y3', title: 'Разбор архитектуры .NET 10 NativeAOT + SIMD', artist: 'DotNet Conf', album: '720p + Opus · 286 МБ', dur: 2910, badge: '720p · OPUS', rg: '-2.1 dB', bpm: 0, offline: true, fav: false, plays: 1, hasVideo: true, art: 'linear-gradient(135deg,#14b8a6,#2563eb 65%,#06090f)', mono: 'AOT', seed: 151 },
+      { id: 'y4', title: 'Daft Punk — Alive 2007 (Full Concert Audio)', artist: 'Live Archive', album: 'Только аудио · 94 МБ', dur: 5040, badge: 'OPUS 160k', rg: '-5.8 dB', bpm: 124, offline: true, fav: true, plays: 8, hasVideo: false, art: 'linear-gradient(135deg,#34d399,#f59e0b 60%,#111827)', mono: '07', seed: 163 }
+    ],
+    playlists: [
+      { id: 'yp1', name: 'Подкасты и доклады', count: 9, dur: '6 ч 40 м', offline: true },
+      { id: 'yp2', name: 'Концерты и лайв-сеты', count: 5, dur: '5 ч 15 м', offline: true }
+    ]
+  }
+};
+
+// ── Per-Phone Independent State (synced when using top global toolbar) ────────
+function createInitialState() {
+  return {
+    section: 'navidrome',
+    subTab: 'all', // all | fav | playlists
+    fullOpen: false,
+    playing: true,
+    smartOrder: true,
+    repeatMode: 0, // 0 off, 1 all, 2 one
+    replayGain: true,
+    speed: 1.0,
+    videoMode: true, // for YT video tracks
+    searchOpen: false,
+    searchQuery: '',
+    currentBySection: { navidrome: 'n1', local: 'l1', youtube: 'y1' },
+    progress: 0.37
+  };
+}
+
+const PHONE_IDS = ['legacy', 'c1', 'c2', 'c3'];
+const states = {};
+PHONE_IDS.forEach(id => states[id] = createInitialState());
+
+// Deterministic 160-bar loudness waveform generator per track seed
+const waveformCache = new Map();
+function getWaveformBars(seed) {
+  if (waveformCache.has(seed)) return waveformCache.get(seed);
+  const bars = new Float32Array(160);
+  for (let i = 0; i < 160; i++) {
+    const t = i / 160;
+    // Musical envelope: intro -> verse -> drop -> breakdown -> climax -> outro
+    const env =
+      0.22
+      + 0.45 * Math.sin(t * Math.PI)
+      + 0.22 * Math.sin((t * 6.2 + seed * 0.3))
+      + 0.14 * Math.cos((t * 17.5 + seed));
+    const micro = 0.18 * Math.abs(Math.sin(i * 1.9 + seed * 3.1)) + 0.1 * Math.cos(i * 4.3 + seed);
+    bars[i] = Math.max(0.1, Math.min(1.0, env * 0.72 + micro));
+  }
+  waveformCache.set(seed, bars);
+  return bars;
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  return `${m}:${String(s).padStart(2,'0')}`;
+}
+
+function getCurrentTrack(st) {
+  const list = SAMPLE_DATA[st.section].tracks;
+  const id = st.currentBySection[st.section];
+  return list.find(t => t.id === id) || list[0];
+}
+
+function getFilteredTracks(st) {
+  let list = SAMPLE_DATA[st.section].tracks;
+  if (st.subTab === 'fav') list = list.filter(t => t.fav);
+  if (st.searchQuery.trim()) {
+    const q = st.searchQuery.toLowerCase();
+    list = list.filter(t => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q));
+  }
+  return list;
+}
+
+function renderChrome(st) {
+  return `
+    <div class="camera-punch"></div>
+    <div class="android-statusbar">
+      <span>12:38</span>
+      <span class="status-icons"><span>5G</span><span>Wi-Fi</span><span>94%</span></span>
+    </div>
+    <div class="insets-overlay">
+      <div class="inset-top-zone">STATUS BAR + CAMERA CUTOUT (SAFE AREA)</div>
+      <div class="inset-bottom-zone">GESTURE NAV INSET</div>
+    </div>
+    <div class="android-gesture-bar"></div>
+  `;
+}
+
+function renderCover(tr, cls, ringSize = 11) {
+  return `
+    <div class="cover ${cls}" style="background:${tr.art}">
+      <div class="cover-ring" style="font-size:${ringSize}px">${tr.mono}</div>
+    </div>
+  `;
+}
+
+function renderVideoStage(tr) {
+  return `
+    <div class="yt-video-stage">
+      <div class="yt-scene"></div>
+      <div class="yt-video-pills">
+        <span class="yt-tag">1080p60 · MergingMediaSource</span>
+        <span class="yt-tag" style="color:#6ee7b7">● Локально</span>
+      </div>
+      <div class="yt-center-badge">${ICONS.youtube} Аппаратный плеер ExoPlayer · PiP готов</div>
+      <div class="yt-video-pills">
+        <span class="yt-tag">Аудио: Opus 160 kbps</span>
+        <span class="yt-tag">Экран выкл → видео стоп</span>
+      </div>
+    </div>
+  `;
+}
+
+// ── Render: LEGACY ("До") ─────────────────────────────────────────────────────
+function renderLegacy(el, st) {
+  const meta = SECTION_META[st.section];
+  const cur = getCurrentTrack(st);
+  const tracks = getFilteredTracks(st);
+  const playlists = SAMPLE_DATA[st.section].playlists;
+  el.style.setProperty('--accent', meta.accent);
+
+  const listHtml = st.subTab === 'playlists'
+    ? playlists.map(p => `
+        <div class="legacy-row">
+          <div style="flex:1;min-width:0;">
+            <div class="legacy-row-title">☰ ${p.name}</div>
+            <div class="legacy-row-sub">Треков: ${p.count} • ${p.dur}</div>
+          </div>
+          <span style="color:#94A3B8;padding:0 6px;">⋮</span>
+        </div>`).join('')
+    : tracks.map(t => `
+        <div class="legacy-row" data-act="playTrack" data-id="${t.id}">
+          <div style="flex:1;min-width:0;">
+            <div class="legacy-row-title" style="color:${t.id === cur.id ? meta.accent : '#F1F5F9'}">${t.title}</div>
+            <div class="legacy-row-sub">${t.artist} • ${t.badge}${t.offline ? ' • ✓' : ''} • ▶ ${t.plays} • ${fmtTime(t.dur)}</div>
+          </div>
+          <span data-act="favTrack" data-id="${t.id}" style="color:${t.fav ? '#FF4D6D' : '#94A3B8'};padding:4px 6px;font-size:16px;">${t.fav ? '♥' : '♡'}</span>
+          <span style="color:#94A3B8;padding:4px 6px;">⋮</span>
+        </div>`).join('');
+
+  el.innerHTML = `
+    ${renderChrome(st)}
+    <div class="legacy-bug-callout">⚠ Верхний ряд кнопок перекрывается камерой и статус-баром</div>
+    <div class="app-viewport">
+      <div class="legacy-top">
+        <button class="legacy-pill ${st.section==='navidrome'?'active':''}" data-act="section" data-val="navidrome">☁ Navidrome</button>
+        <button class="legacy-pill ${st.section==='local'?'active':''}" data-act="section" data-val="local">📁 Локальные</button>
+        <button class="legacy-pill ${st.section==='youtube'?'active':''}" data-act="section" data-val="youtube">▶ YouTube</button>
+      </div>
+      <div class="legacy-sub">
+        <button class="legacy-tab ${st.subTab==='all'?'active':''}" data-act="subtab" data-val="all">Треки</button>
+        <button class="legacy-tab ${st.subTab==='fav'?'active':''}" data-act="subtab" data-val="fav" style="flex:1.25">♥ Понравившиеся</button>
+        <button class="legacy-tab ${st.subTab==='playlists'?'active':''}" data-act="subtab" data-val="playlists">Плейлисты</button>
+      </div>
+      <div class="legacy-actions">
+        <div class="legacy-search">Поиск в разделе...</div>
+        <button class="legacy-chip">${st.section==='youtube'?'🌐 Браузер YT':'✨ Умная волна'}</button>
+        <button class="legacy-chip">⚙</button>
+      </div>
+      <div class="scroll-list">${listHtml}</div>
+      <div class="legacy-mini" data-act="openFull">
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${cur.title}</div>
+          <div style="font-size:11px;color:#94A3B8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${cur.artist} • ${cur.badge} • ▶ ${cur.plays}</div>
+        </div>
+        <button class="legacy-chip" data-act="togglePlay">${st.playing ? '⏸' : '▶'}</button>
+        <button class="legacy-chip" data-act="nextTrack">⏭</button>
+      </div>
+    </div>
+
+    <div class="full-player-sheet legacy-full ${st.fullOpen ? 'open' : ''}">
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="legacy-chip" data-act="closeFull">⌄ Свернуть</button>
+        <div style="flex:1;text-align:center;font-size:11.5px;color:#94A3B8;">Раздел: ${meta.label}</div>
+        <button class="legacy-chip" data-act="cycleSpeed">${st.speed}x</button>
+      </div>
+      ${cur.hasVideo ? `<div style="margin:14px 0;">${renderVideoStage(cur)}</div>` : `<div class="legacy-blank-art">Пустой тёмный контейнер PlayerView<br>(обложка альбома сейчас не отображается)</div>`}
+      <div>
+        <div style="font-size:18px;font-weight:700;">${cur.title}</div>
+        <div style="font-size:13px;color:#94A3B8;margin-top:2px;">${cur.artist} — ${cur.album}</div>
+        <div style="font-size:11px;color:${meta.accent};margin:4px 0 10px;">${cur.badge} • ✓ Офлайн • Прослушиваний: ${cur.plays} • RG ON</div>
+        <div class="waveform-wrap" style="height:64px;" data-wf="legacy"><canvas class="waveform-canvas"></canvas></div>
+        <div class="fp-times"><span>${fmtTime(cur.dur * st.progress)}</span><span>${fmtTime(cur.dur)}</span></div>
+        <div style="display:flex;gap:6px;margin-top:12px;">
+          <button class="legacy-chip" data-act="favCur" style="width:44px;height:42px;color:${cur.fav?'#FF4D6D':'#fff'}">${cur.fav?'♥':'♡'}</button>
+          <button class="legacy-chip" data-act="prevTrack" style="width:44px;height:42px;">⏮</button>
+          <button class="legacy-pill active" data-act="togglePlay" style="height:42px;">${st.playing?'⏸ Пауза':'▶ Играть'}</button>
+          <button class="legacy-chip" data-act="nextTrack" style="width:44px;height:42px;">⏭</button>
+          <button class="legacy-chip" data-act="toggleSmart" style="height:42px;background:${st.smartOrder?meta.accent:'#1C2533'};color:${st.smartOrder?'#0B0F14':'#fff'}">✨</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ── Render: CONCEPT 1 ("Obsidian Studio") ─────────────────────────────────────
+function renderConcept1(el, st) {
+  const meta = SECTION_META[st.section];
+  const cur = getCurrentTrack(st);
+  const tracks = getFilteredTracks(st);
+  const playlists = SAMPLE_DATA[st.section].playlists;
+  el.style.setProperty('--accent', meta.accent);
+
+  const listHtml = st.subTab === 'playlists'
+    ? playlists.map(p => `
+        <div class="c1-track">
+          <div class="cover c1-cover" style="background:linear-gradient(135deg,${meta.accent},#1e293b)"><div class="cover-ring">${ICONS.list}</div></div>
+          <div class="c1-track-info">
+            <div class="c1-track-title">${p.name}</div>
+            <div class="c1-track-sub">${p.count} треков · ${p.dur} ${p.offline ? '<span class="micro-badge off">Офлайн</span>' : ''}</div>
+          </div>
+          <button class="row-action-btn">${ICONS.more}</button>
+        </div>`).join('')
+    : tracks.map(t => {
+        const active = t.id === cur.id;
+        return `
+        <div class="c1-track ${active ? 'playing' : ''} ${!st.playing ? 'paused' : ''}" data-act="playTrack" data-id="${t.id}">
+          ${renderCover(t, 'c1-cover', 10)}
+          <div class="c1-track-info">
+            <div class="c1-track-title">
+              ${active ? `<span class="eq-bars"><i></i><i></i><i></i></span>` : ''}
+              <span style="overflow:hidden;text-overflow:ellipsis;">${t.title}</span>
+            </div>
+            <div class="c1-track-sub">
+              <span>${t.artist}</span>
+              <span class="micro-badge ${t.badge.includes('24/')?'hires':''}">${t.badge}</span>
+              ${t.offline ? `<span class="micro-badge off">✓</span>` : ''}
+            </div>
+          </div>
+          <button class="row-action-btn ${t.fav?'liked':''}" data-act="favTrack" data-id="${t.id}">${t.fav ? ICONS.heartFill : ICONS.heart}</button>
+          <button class="row-action-btn">${ICONS.more}</button>
+        </div>`;
+      }).join('');
+
+  el.innerHTML = `
+    ${renderChrome(st)}
+    <div class="app-viewport">
+      <div class="c1-header">
+        <div class="c1-title-wrap">
+          <span class="c1-kicker"><span class="dot" style="background:${meta.accent}"></span>${meta.kicker}</span>
+          <div class="c1-title">${meta.label}</div>
+        </div>
+        <div class="c1-icon-actions">
+          <button class="c1-icon-btn" data-act="toggleSearch" title="Поиск">${ICONS.search}</button>
+          <button class="c1-icon-btn" title="${meta.settingsHint}">${ICONS.sliders}</button>
+        </div>
+      </div>
+
+      <div class="c1-search-bar ${st.searchOpen ? 'open' : ''}">
+        ${ICONS.search}
+        <input type="text" placeholder="Поиск в ${meta.label}..." value="${st.searchQuery}" data-act="searchInput" />
+      </div>
+
+      <div class="c1-chips-row">
+        <button class="c1-chip ${st.subTab==='all'?'active':''}" data-act="subtab" data-val="all">Все треки</button>
+        <button class="c1-chip ${st.subTab==='fav'?'active':''}" data-act="subtab" data-val="fav">${ICONS.heart} Понравившиеся</button>
+        <button class="c1-chip ${st.subTab==='playlists'?'active':''}" data-act="subtab" data-val="playlists">${ICONS.list} Плейлисты</button>
+      </div>
+
+      <div class="scroll-list">
+        <div class="c1-hero-card" data-act="startWave">
+          <div class="c1-hero-text">
+            <h3>${meta.heroTitle}</h3>
+            <p>${meta.heroSub}</p>
+          </div>
+          <button class="c1-hero-play">${st.section==='youtube' ? ICONS.globe : ICONS.sparkles}</button>
+        </div>
+        ${listHtml}
+        <div style="height:10px;"></div>
+      </div>
+
+      <div class="c1-bottom-stack">
+        <div class="c1-mini" data-act="openFull">
+          ${renderCover(cur, 'c1-mini-cover', 9)}
+          <div class="c1-mini-text">
+            <div class="c1-mini-title">${cur.title}</div>
+            <div class="c1-mini-sub">${cur.artist} · ${cur.badge}</div>
+          </div>
+          <button class="c1-mini-btn primary" data-act="togglePlay">${st.playing ? ICONS.pause : ICONS.play}</button>
+          <button class="c1-mini-btn" data-act="nextTrack">${ICONS.next}</button>
+          <div class="c1-mini-progress"><i style="width:${Math.round(st.progress*100)}%"></i></div>
+        </div>
+
+        <nav class="c1-bottom-nav">
+          <button class="c1-nav-item ${st.section==='navidrome'?'active':''}" data-act="section" data-val="navidrome">
+            <div class="c1-nav-pill">${ICONS.cloud}</div>
+            <span>Navidrome</span>
+          </button>
+          <button class="c1-nav-item ${st.section==='local'?'active':''}" data-act="section" data-val="local">
+            <div class="c1-nav-pill">${ICONS.folder}</div>
+            <span>Локальные</span>
+          </button>
+          <button class="c1-nav-item ${st.section==='youtube'?'active':''}" data-act="section" data-val="youtube">
+            <div class="c1-nav-pill">${ICONS.youtube}</div>
+            <span>YouTube</span>
+          </button>
+        </nav>
+      </div>
+    </div>
+
+    <!-- Full Player Sheet -->
+    <div class="full-player-sheet c1-full ${st.fullOpen ? 'open' : ''}">
+      <div>
+        <div class="fp-handle" data-act="closeFull" style="cursor:pointer;"></div>
+        <div class="fp-topbar">
+          <button class="fp-icon-btn" data-act="closeFull">${ICONS.chevDown}</button>
+          <div class="fp-source-label">
+            <small>ИГРАЕТ ИЗ РАЗДЕЛА</small>
+            <span>${meta.label}</span>
+          </div>
+          ${cur.hasVideo ? `<button class="fp-pill-btn active" data-act="toggleVideo">${st.videoMode ? 'Видео' : 'Аудио'}</button>` : `<button class="fp-icon-btn">${ICONS.more}</button>`}
+        </div>
+      </div>
+
+      ${cur.hasVideo && st.videoMode
+        ? `<div style="margin:auto 0;">${renderVideoStage(cur)}</div>`
+        : renderCover(cur, 'c1-art-box', 28)}
+
+      <div>
+        <div class="fp-meta-row">
+          <div style="min-width:0;">
+            <div class="fp-track-title">${cur.title}</div>
+            <div class="fp-track-artist">${cur.artist} · ${cur.album}</div>
+          </div>
+          <button class="row-action-btn ${cur.fav?'liked':''}" data-act="favCur" style="width:38px;height:38px;">${cur.fav ? ICONS.heartFill : ICONS.heart}</button>
+        </div>
+        <div class="fp-telemetry">
+          <span class="fp-tele-pill accent">${cur.badge}</span>
+          ${cur.offline ? `<span class="fp-tele-pill" style="color:#6ee7b7">✓ Офлайн</span>` : `<span class="fp-tele-pill">Direct Stream</span>`}
+          <span class="fp-tele-pill">RG ${st.replayGain ? cur.rg : 'OFF'}</span>
+          <span class="fp-tele-pill">▶ ${cur.plays}</span>
+        </div>
+
+        <div class="waveform-wrap" style="height:64px;margin-top:12px;" data-wf="c1"><canvas class="waveform-canvas"></canvas></div>
+        <div class="fp-times"><span>${fmtTime(cur.dur * st.progress)}</span><span>${fmtTime(cur.dur)}</span></div>
+
+        <div class="fp-transport">
+          <button class="fp-ctrl ${st.smartOrder?'active':''}" data-act="toggleSmart" title="Умная волна">${ICONS.sparkles}</button>
+          <button class="fp-ctrl" data-act="prevTrack">${ICONS.prev}</button>
+          <button class="fp-play-big" data-act="togglePlay">${st.playing ? ICONS.pause : ICONS.play}</button>
+          <button class="fp-ctrl" data-act="nextTrack">${ICONS.next}</button>
+          <button class="fp-ctrl ${st.repeatMode>0?'active':''}" data-act="cycleRepeat" title="Повтор">${ICONS.repeat}</button>
+        </div>
+
+        <div class="fp-util-row" style="margin-top:10px;">
+          <button class="fp-pill-btn" data-act="cycleSpeed">${st.speed}x</button>
+          <button class="fp-pill-btn ${st.replayGain?'active':''}" data-act="toggleRg">RG ${st.replayGain?'ON':'OFF'}</button>
+          ${cur.hasVideo ? `<button class="fp-pill-btn">${ICONS.pip} PiP</button>` : ''}
+          <button class="fp-pill-btn">${ICONS.queue} Очередь</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ── Render: CONCEPT 2 ("Prism Glass") ─────────────────────────────────────────
+function renderConcept2(el, st) {
+  const meta = SECTION_META[st.section];
+  const cur = getCurrentTrack(st);
+  const tracks = getFilteredTracks(st);
+  const playlists = SAMPLE_DATA[st.section].playlists;
+  const favCount = SAMPLE_DATA[st.section].tracks.filter(t => t.fav).length;
+  el.style.setProperty('--accent', meta.accent);
+
+  const listHtml = st.subTab === 'playlists'
+    ? playlists.map(p => `
+        <div class="c2-track">
+          <div class="cover c2-cover" style="background:linear-gradient(135deg,${meta.accent},#312e81)"><div class="cover-ring">${ICONS.list}</div></div>
+          <div class="c1-track-info">
+            <div class="c1-track-title">${p.name}</div>
+            <div class="c1-track-sub">${p.count} треков · ${p.dur}</div>
+          </div>
+          <button class="row-action-btn">${ICONS.more}</button>
+        </div>`).join('')
+    : tracks.map(t => {
+        const active = t.id === cur.id;
+        return `
+        <div class="c2-track ${active ? 'playing' : ''} ${!st.playing ? 'paused' : ''}" data-act="playTrack" data-id="${t.id}">
+          ${renderCover(t, 'c2-cover', 10)}
+          <div class="c1-track-info">
+            <div class="c1-track-title" style="color:${active ? meta.accent : '#fff'}">
+              ${active ? `<span class="eq-bars"><i></i><i></i><i></i></span>` : ''}
+              <span style="overflow:hidden;text-overflow:ellipsis;">${t.title}</span>
+            </div>
+            <div class="c1-track-sub">${t.artist} · ${t.badge}</div>
+          </div>
+          <span style="font-size:10.5px;color:#64748b;font-variant-numeric:tabular-nums;">${fmtTime(t.dur)}</span>
+          <button class="row-action-btn ${t.fav?'liked':''}" data-act="favTrack" data-id="${t.id}">${t.fav ? ICONS.heartFill : ICONS.heart}</button>
+        </div>`;
+      }).join('');
+
+  el.innerHTML = `
+    ${renderChrome(st)}
+    <div class="app-viewport">
+      <div class="c2-header">
+        <div>
+          <h1>${meta.label}</h1>
+          <div class="c2-header-sub">${meta.kicker}</div>
+        </div>
+        <div style="display:flex;gap:7px;">
+          <button class="c2-glass-btn" data-act="toggleSearch">${ICONS.search}</button>
+          <button class="c2-glass-btn">${ICONS.sliders}</button>
+        </div>
+      </div>
+
+      <div class="c1-search-bar ${st.searchOpen ? 'open' : ''}" style="margin:0 18px 10px;border-radius:12px;">
+        ${ICONS.search}
+        <input type="text" placeholder="Поиск трека или артиста..." value="${st.searchQuery}" data-act="searchInput" />
+      </div>
+
+      <div class="scroll-list" style="padding-bottom:136px;">
+        <div class="c2-quick-grid">
+          <button class="c2-qcard wave" data-act="startWave">
+            <div class="c2-qcard-top">${st.section==='youtube' ? ICONS.globe : ICONS.sparkles}<span style="font-size:10px;font-weight:700;">СТАРТ</span></div>
+            <strong>${st.section==='youtube' ? 'Браузер YT' : 'Умная волна'}</strong>
+            <span>${st.section==='youtube' ? 'Скачать 1080p / Opus' : 'Аудио-подбор 128D'}</span>
+          </button>
+          <button class="c2-qcard ${st.subTab==='fav'?'active':''}" data-act="subtab" data-val="${st.subTab==='fav'?'all':'fav'}">
+            <div class="c2-qcard-top" style="color:var(--rose)">${ICONS.heartFill}<span>${favCount}</span></div>
+            <strong>Понравившиеся</strong>
+            <span>${st.section==='navidrome' ? 'Доступно офлайн' : 'Избранное раздела'}</span>
+          </button>
+          <button class="c2-qcard ${st.subTab==='all'?'active':''}" data-act="subtab" data-val="all">
+            <div class="c2-qcard-top">${ICONS.music}<span>${SAMPLE_DATA[st.section].tracks.length}</span></div>
+            <strong>Все треки</strong>
+            <span>Прямой поток / Локально</span>
+          </button>
+          <button class="c2-qcard ${st.subTab==='playlists'?'active':''}" data-act="subtab" data-val="playlists">
+            <div class="c2-qcard-top">${ICONS.list}<span>${playlists.length}</span></div>
+            <strong>Плейлисты</strong>
+            <span>Изолированы в разделе</span>
+          </button>
+        </div>
+
+        <div class="c2-section-heading">
+          <span>${st.subTab==='playlists' ? 'Плейлисты' : st.subTab==='fav' ? 'Понравившиеся' : 'Медиатека'}</span>
+          <span style="color:${meta.accent};font-size:11px;">${st.subTab==='fav' && st.section==='navidrome' ? '⬇ Всё офлайн' : 'Сортировка'}</span>
+        </div>
+
+        ${listHtml}
+      </div>
+
+      <!-- Floating Glass Mini + Floating Capsule Section Dock -->
+      <div class="c2-floating-footer">
+        <div class="c2-mini-glass" data-act="openFull">
+          ${renderCover(cur, 'c1-mini-cover', 9)}
+          <div class="c1-mini-text">
+            <div class="c1-mini-title">${cur.title}</div>
+            <div class="c1-mini-sub">${cur.artist} · ${fmtTime(cur.dur * st.progress)} / ${fmtTime(cur.dur)}</div>
+          </div>
+          <button class="c1-mini-btn primary" data-act="togglePlay">${st.playing ? ICONS.pause : ICONS.play}</button>
+          <button class="c1-mini-btn" data-act="nextTrack">${ICONS.next}</button>
+        </div>
+
+        <div class="c2-capsule-nav">
+          <button class="c2-cap-btn ${st.section==='navidrome'?'active':''}" data-act="section" data-val="navidrome"><span class="cap-dot"></span>Navidrome</button>
+          <button class="c2-cap-btn ${st.section==='local'?'active':''}" data-act="section" data-val="local"><span class="cap-dot"></span>Локальные</button>
+          <button class="c2-cap-btn ${st.section==='youtube'?'active':''}" data-act="section" data-val="youtube"><span class="cap-dot"></span>YouTube</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- C2 Full Player (Ambient Dynamic Mesh) -->
+    <div class="full-player-sheet c2-full ${st.fullOpen ? 'open' : ''} ${!st.playing ? 'paused-art' : ''}">
+      <div>
+        <div class="fp-handle" data-act="closeFull" style="cursor:pointer;"></div>
+        <div class="fp-topbar">
+          <button class="c2-glass-btn" data-act="closeFull">${ICONS.chevDown}</button>
+          <div class="fp-source-label">
+            <small>${meta.label.toUpperCase()}</small>
+            <span>${cur.badge}</span>
+          </div>
+          <button class="c2-glass-btn" data-act="favCur" style="color:${cur.fav?'var(--rose)':'#fff'}">${cur.fav ? ICONS.heartFill : ICONS.heart}</button>
+        </div>
+      </div>
+
+      ${cur.hasVideo && st.videoMode
+        ? `<div style="margin:auto 0;">${renderVideoStage(cur)}</div>`
+        : renderCover(cur, 'c2-art-hero', 32)}
+
+      <div>
+        <div style="text-align:center;margin-bottom:8px;">
+          <div class="fp-track-title" style="font-size:18.5px;">${cur.title}</div>
+          <div class="fp-track-artist">${cur.artist} — ${cur.album}</div>
+        </div>
+
+        <div class="waveform-wrap" style="height:58px;" data-wf="c2"><canvas class="waveform-canvas"></canvas></div>
+        <div class="fp-times"><span>${fmtTime(cur.dur * st.progress)}</span><span>-${fmtTime(cur.dur * (1 - st.progress))}</span></div>
+
+        <div class="fp-transport" style="justify-content:center;gap:22px;margin:6px 0 12px;">
+          <button class="fp-ctrl" data-act="prevTrack">${ICONS.prev}</button>
+          <button class="fp-play-big" data-act="togglePlay">${st.playing ? ICONS.pause : ICONS.play}</button>
+          <button class="fp-ctrl" data-act="nextTrack">${ICONS.next}</button>
+        </div>
+
+        <div class="c2-glass-dock">
+          <button class="fp-pill-btn ${st.smartOrder?'active':''}" data-act="toggleSmart" style="border:none;background:transparent;">${ICONS.sparkles} Волна</button>
+          <button class="fp-pill-btn" data-act="cycleSpeed" style="border:none;background:transparent;">${st.speed}x</button>
+          ${cur.hasVideo
+            ? `<button class="fp-pill-btn active" data-act="toggleVideo" style="border:none;background:transparent;">${ICONS.pip} ${st.videoMode?'Видео':'Аудио'}</button>`
+            : `<button class="fp-pill-btn ${st.replayGain?'active':''}" data-act="toggleRg" style="border:none;background:transparent;">RG</button>`}
+          <button class="fp-pill-btn ${st.repeatMode>0?'active':''}" data-act="cycleRepeat" style="border:none;background:transparent;">${ICONS.repeat}</button>
+          <button class="fp-pill-btn" style="border:none;background:transparent;">${ICONS.queue}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ── Render: CONCEPT 3 ("Hi-Res Deck") ─────────────────────────────────────────
+function renderConcept3(el, st) {
+  const meta = SECTION_META[st.section];
+  const cur = getCurrentTrack(st);
+  const tracks = getFilteredTracks(st);
+  const playlists = SAMPLE_DATA[st.section].playlists;
+  el.style.setProperty('--accent', meta.accent);
+
+  const listHtml = st.subTab === 'playlists'
+    ? playlists.map(p => `
+        <div class="c3-track">
+          <div class="cover c3-cover" style="background:linear-gradient(135deg,#1e293b,${meta.accent})"><div class="cover-ring">${ICONS.list}</div></div>
+          <div class="c1-track-info">
+            <div class="c1-track-title">${p.name}</div>
+            <div class="c3-mono-meta"><b>${p.count} TRK</b> · ${p.dur} ${p.offline ? '· OFFLINE' : ''}</div>
+          </div>
+          <button class="row-action-btn">${ICONS.more}</button>
+        </div>`).join('')
+    : tracks.map(t => {
+        const active = t.id === cur.id;
+        return `
+        <div class="c3-track ${active ? 'playing' : ''} ${!st.playing ? 'paused' : ''}" data-act="playTrack" data-id="${t.id}">
+          ${renderCover(t, 'c3-cover', 9)}
+          <div class="c1-track-info">
+            <div class="c1-track-title" style="font-size:13px;color:${active ? meta.accent : '#f8fafc'}">
+              ${active ? `<span class="eq-bars"><i></i><i></i><i></i></span>` : ''}
+              <span style="overflow:hidden;text-overflow:ellipsis;">${t.title}</span>
+            </div>
+            <div class="c3-mono-meta">
+              <span style="color:#cbd5e1;font-family:inherit;">${t.artist}</span>
+              <span>·</span>
+              <b>${t.badge}</b>
+              ${t.bpm ? `<span>${t.bpm} BPM</span>` : ''}
+              ${t.offline ? `<span style="color:#6ee7b7">●</span>` : ''}
+            </div>
+          </div>
+          <button class="row-action-btn ${t.fav?'liked':''}" data-act="favTrack" data-id="${t.id}">${t.fav ? ICONS.heartFill : ICONS.heart}</button>
+          <button class="row-action-btn">${ICONS.more}</button>
+        </div>`;
+      }).join('');
+
+  el.innerHTML = `
+    ${renderChrome(st)}
+    <div class="app-viewport">
+      <!-- Top Header SAFELY inset below status bar + punch-hole camera -->
+      <div class="c3-safe-header">
+        <div class="c3-top-meta">
+          <div class="c3-brand-mono">
+            <span>EXON</span>
+            <span class="c3-engine-pill">${st.speed === 1 ? 'DSP OFFLOAD' : 'SW RESAMPLE ' + st.speed + 'x'}</span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button class="c1-icon-btn" style="width:30px;height:30px;border-radius:8px;" data-act="toggleSearch">${ICONS.search}</button>
+            <button class="c1-icon-btn" style="width:30px;height:30px;border-radius:8px;">${ICONS.sliders}</button>
+          </div>
+        </div>
+
+        <div class="c3-section-tabs">
+          <button class="c3-sec-btn ${st.section==='navidrome'?'active':''}" data-act="section" data-val="navidrome">Navidrome</button>
+          <button class="c3-sec-btn ${st.section==='local'?'active':''}" data-act="section" data-val="local">Локальные</button>
+          <button class="c3-sec-btn ${st.section==='youtube'?'active':''}" data-act="section" data-val="youtube">YouTube</button>
+        </div>
+      </div>
+
+      <div class="c1-search-bar ${st.searchOpen ? 'open' : ''}" style="margin:8px 14px 2px;border-radius:8px;">
+        ${ICONS.search}
+        <input type="text" placeholder="Фильтр в ${meta.label}..." value="${st.searchQuery}" data-act="searchInput" />
+      </div>
+
+      <div class="c3-toolbar">
+        <button class="c3-subtab ${st.subTab==='all'?'active':''}" data-act="subtab" data-val="all">Треки</button>
+        <button class="c3-subtab ${st.subTab==='fav'?'active':''}" data-act="subtab" data-val="fav">♥ Избр.</button>
+        <button class="c3-subtab ${st.subTab==='playlists'?'active':''}" data-act="subtab" data-val="playlists">Списки</button>
+        <button class="c3-wave-btn" data-act="startWave">${st.section==='youtube' ? ICONS.globe : ICONS.sparkles} ${st.section==='youtube' ? 'YT' : 'Волна'}</button>
+      </div>
+
+      <div class="scroll-list">${listHtml}</div>
+
+      <!-- Mini-Deck with live embedded mini-waveform -->
+      <div class="c3-mini-deck" data-act="openFull">
+        <div class="c3-mini-top">
+          ${renderCover(cur, 'c1-mini-cover', 9)}
+          <div class="c1-mini-text">
+            <div class="c1-mini-title">${cur.title}</div>
+            <div class="c3-mono-meta" style="margin-top:1px;"><span>${cur.artist}</span> · <b>${cur.badge}</b></div>
+          </div>
+          <button class="c1-mini-btn primary" style="border-radius:10px;" data-act="togglePlay">${st.playing ? ICONS.pause : ICONS.play}</button>
+          <button class="c1-mini-btn" style="border-radius:10px;" data-act="nextTrack">${ICONS.next}</button>
+        </div>
+        <div class="c3-mini-wave-strip waveform-wrap" data-wf="c3-mini"><canvas class="waveform-canvas"></canvas></div>
+      </div>
+    </div>
+
+    <!-- C3 Full Player (Pure OLED Audiophile Deck) -->
+    <div class="full-player-sheet c3-full ${st.fullOpen ? 'open' : ''}">
+      <div>
+        <div class="fp-topbar">
+          <button class="c1-icon-btn" style="border-radius:10px;" data-act="closeFull">${ICONS.chevDown}</button>
+          <div class="fp-source-label">
+            <small>SECTION · ${meta.label.toUpperCase()}</small>
+            <span style="font-family:ui-monospace,monospace;font-size:11px;">PLAYS: ${cur.plays} · ${cur.offline ? 'LOCAL CACHE' : 'DIRECT STREAM'}</span>
+          </div>
+          <button class="c1-icon-btn" data-act="favCur" style="border-radius:10px;color:${cur.fav?'var(--rose)':'#fff'}">${cur.fav ? ICONS.heartFill : ICONS.heart}</button>
+        </div>
+
+        <div class="c3-signal-chain">
+          <span>${cur.badge} → RG ${st.replayGain ? cur.rg : 'BYPASS'}</span>
+          <span>${st.speed === 1 ? 'DSP OFFLOAD' : st.speed + 'x SW'}</span>
+        </div>
+      </div>
+
+      ${cur.hasVideo && st.videoMode
+        ? `<div style="margin:auto 0;">${renderVideoStage(cur)}</div>`
+        : `<div class="cover c3-art-frame" style="background:${cur.art}">
+            <div class="cover-ring" style="font-size:26px">${cur.mono}</div>
+            <div class="c3-art-corner">${cur.bpm ? cur.bpm + ' BPM' : 'VIDEO/AUDIO'}</div>
+           </div>`}
+
+      <div class="c3-deck-box">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+          <div style="min-width:0;">
+            <div style="font-size:16px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${cur.title}</div>
+            <div style="font-size:11.5px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${cur.artist} — ${cur.album}</div>
+          </div>
+          <button class="fp-pill-btn" data-act="cycleSpeed" style="border-radius:7px;">${st.speed}x</button>
+        </div>
+
+        <div class="waveform-wrap" style="height:68px;" data-wf="c3"><canvas class="waveform-canvas"></canvas></div>
+        <div class="fp-times" style="font-family:ui-monospace,monospace;">
+          <span style="color:${meta.accent}">${fmtTime(cur.dur * st.progress)}</span>
+          <span>${fmtTime(cur.dur)}</span>
+        </div>
+
+        <div class="c3-tactile-row">
+          <button class="c3-tactile-btn ${st.smartOrder?'active':''}" data-act="toggleSmart" title="Умная волна">${ICONS.sparkles}</button>
+          <button class="c3-tactile-btn" data-act="prevTrack">${ICONS.prev}</button>
+          <button class="c3-tactile-btn play" data-act="togglePlay">${st.playing ? ICONS.pause : ICONS.play}</button>
+          <button class="c3-tactile-btn" data-act="nextTrack">${ICONS.next}</button>
+          <button class="c3-tactile-btn ${st.repeatMode>0?'active':''}" data-act="cycleRepeat" title="Повтор">${ICONS.repeat}</button>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;margin-top:8px;">
+          <button class="fp-pill-btn ${st.replayGain?'active':''}" data-act="toggleRg" style="border-radius:7px;height:26px;">ReplayGain</button>
+          ${cur.hasVideo ? `<button class="fp-pill-btn active" data-act="toggleVideo" style="border-radius:7px;height:26px;">${ICONS.pip} ${st.videoMode?'Видео/PiP':'Только звук'}</button>` : ''}
+          <button class="fp-pill-btn" style="border-radius:7px;height:26px;">${ICONS.queue} Очередь</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ── Draw High-DPI 160-bar Waveforms matching WaveformSeekBarView.cs ──────────
+function drawAllWaveforms(phoneId) {
+  const container = document.getElementById('phone-' + phoneId);
+  if (!container) return;
+  const st = states[phoneId];
+  const meta = SECTION_META[st.section];
+  const cur = getCurrentTrack(st);
+  const bars = getWaveformBars(cur.seed);
+
+  container.querySelectorAll('.waveform-wrap').forEach(wrap => {
+    const canvas = wrap.querySelector('canvas');
+    if (!canvas) return;
+    const isMini = wrap.dataset.wf === 'c3-mini';
+    const dpr = window.devicePixelRatio || 2;
+    const rect = wrap.getBoundingClientRect();
+    const w = Math.max(200, Math.round(rect.width || 300));
+    const h = Math.max(16, Math.round(rect.height || (isMini ? 18 : 64)));
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle grid line for Concept 3 audiophile deck
+    if (phoneId === 'c3' && !isMini) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, h * 0.5);
+      ctx.lineTo(w, h * 0.5);
+      ctx.stroke();
+    }
+
+    const count = isMini ? 96 : 120; // dense crisp bars scaled to preview width
+    const step = w / count;
+    const barW = Math.max(1.4, step * 0.62);
+    const splitX = w * st.progress;
+    const cy = h * 0.5;
+    const maxH = h * (isMini ? 0.86 : 0.88);
+
+    for (let i = 0; i < count; i++) {
+      const src = Math.floor(i * bars.length / count);
+      const val = bars[src];
+      const x = i * step + (step - barW) * 0.5;
+      const bh = Math.max(barW, val * maxH);
+      const y = cy - bh * 0.5;
+      const r = barW * 0.5;
+      const played = (x + barW * 0.5) <= splitX;
+
+      ctx.fillStyle = played
+        ? meta.accent
+        : (phoneId === 'c2' ? 'rgba(255,255,255,0.22)' : '#2d3a4d');
+
+      ctx.beginPath();
+      ctx.roundRect(x, y, barW, bh, r);
+      ctx.fill();
+    }
+
+    // Playhead cursor line
+    if (!isMini) {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.fillRect(splitX - 1, h * 0.05, 2, h * 0.9);
+    }
+  });
+}
+
+// ── Render Orchestrator & Event Binding ───────────────────────────────────────
+function renderPhone(phoneId) {
+  const el = document.getElementById('phone-' + phoneId);
+  if (!el) return;
+  const st = states[phoneId];
+  if (phoneId === 'legacy') renderLegacy(el, st);
+  else if (phoneId === 'c1') renderConcept1(el, st);
+  else if (phoneId === 'c2') renderConcept2(el, st);
+  else if (phoneId === 'c3') renderConcept3(el, st);
+
+  // Restore focus on search input if open
+  drawAllWaveforms(phoneId);
+  bindWaveformScrubbing(phoneId);
+}
+
+function renderAll() {
+  PHONE_IDS.forEach(renderPhone);
+}
+
+function bindWaveformScrubbing(phoneId) {
+  const container = document.getElementById('phone-' + phoneId);
+  container.querySelectorAll('.waveform-wrap').forEach(wrap => {
+    let dragging = false;
+    const applyClientX = (clientX) => {
+      const rect = wrap.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      states[phoneId].progress = frac;
+      renderPhone(phoneId);
+    };
+    wrap.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      dragging = true;
+      wrap.setPointerCapture(e.pointerId);
+      applyClientX(e.clientX);
+    });
+    wrap.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      e.stopPropagation();
+      applyClientX(e.clientX);
+    });
+    wrap.addEventListener('pointerup', () => { dragging = false; });
+    wrap.addEventListener('pointercancel', () => { dragging = false; });
+  });
+}
+
+// Delegated interactions inside each phone screen
+PHONE_IDS.forEach(phoneId => {
+  const el = document.getElementById('phone-' + phoneId);
+  el.addEventListener('click', (e) => {
+    const target = e.target.closest('[data-act]');
+    if (!target) return;
+    const act = target.dataset.act;
+    const st = states[phoneId];
+
+    // Prevent bubbling from nested buttons inside track row / mini-player
+    if (['togglePlay', 'nextTrack', 'prevTrack', 'favTrack', 'favCur'].includes(act)) {
+      e.stopPropagation();
+    }
+
+    if (act === 'section') {
+      st.section = target.dataset.val;
+      st.subTab = 'all';
+    } else if (act === 'subtab') {
+      st.subTab = target.dataset.val;
+    } else if (act === 'playTrack') {
+      st.currentBySection[st.section] = target.dataset.id;
+      st.playing = true;
+      st.progress = 0.14;
+      const tr = getCurrentTrack(st);
+      if (st.section === 'youtube' && tr.hasVideo) st.fullOpen = true;
+    } else if (act === 'favTrack') {
+      const tr = SAMPLE_DATA[st.section].tracks.find(t => t.id === target.dataset.id);
+      if (tr) tr.fav = !tr.fav;
+      renderAll(); // keep sample favorites consistent
+      return;
+    } else if (act === 'favCur') {
+      const tr = getCurrentTrack(st);
+      if (tr) tr.fav = !tr.fav;
+      renderAll();
+      return;
+    } else if (act === 'openFull') {
+      st.fullOpen = true;
+    } else if (act === 'closeFull') {
+      st.fullOpen = false;
+    } else if (act === 'togglePlay') {
+      st.playing = !st.playing;
+    } else if (act === 'nextTrack' || act === 'prevTrack') {
+      const list = SAMPLE_DATA[st.section].tracks;
+      const idx = list.findIndex(t => t.id === st.currentBySection[st.section]);
+      const nextIdx = act === 'nextTrack'
+        ? (idx + 1) % list.length
+        : (idx - 1 + list.length) % list.length;
+      st.currentBySection[st.section] = list[nextIdx].id;
+      st.progress = 0.08;
+      st.playing = true;
+    } else if (act === 'toggleSmart') {
+      st.smartOrder = !st.smartOrder;
+    } else if (act === 'startWave') {
+      st.smartOrder = true;
+      st.playing = true;
+      st.fullOpen = true;
+    } else if (act === 'cycleRepeat') {
+      st.repeatMode = (st.repeatMode + 1) % 3;
+    } else if (act === 'toggleRg') {
+      st.replayGain = !st.replayGain;
+    } else if (act === 'toggleVideo') {
+      st.videoMode = !st.videoMode;
+    } else if (act === 'cycleSpeed') {
+      const speeds = [1.0, 1.25, 1.5, 2.0, 0.75];
+      st.speed = speeds[(speeds.indexOf(st.speed) + 1) % speeds.length];
+    } else if (act === 'toggleSearch') {
+      st.searchOpen = !st.searchOpen;
+      if (!st.searchOpen) st.searchQuery = '';
+    }
+
+    renderPhone(phoneId);
+  });
+
+  el.addEventListener('input', (e) => {
+    if (e.target.dataset.act === 'searchInput') {
+      states[phoneId].searchQuery = e.target.value;
+      const pos = e.target.selectionStart;
+      renderPhone(phoneId);
+      const inp = el.querySelector('[data-act="searchInput"]');
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    }
+  });
+});
+
+// ── Global Comparison Toolbar Controls ───────────────────────────────────────
+document.querySelectorAll('#globalScreenGroup .seg-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#globalScreenGroup .seg-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const mode = btn.dataset.screen;
+    PHONE_IDS.forEach(id => {
+      if (mode === 'library') {
+        states[id].fullOpen = false;
+      } else if (mode === 'player') {
+        states[id].fullOpen = true;
+      } else if (mode === 'ytvideo') {
+        states[id].section = 'youtube';
+        states[id].currentBySection.youtube = 'y1';
+        states[id].videoMode = true;
+        states[id].fullOpen = true;
+      }
+    });
+    if (mode === 'ytvideo') {
+      document.querySelectorAll('#globalSectionGroup .seg-btn').forEach(b =>
+        b.classList.toggle('active', b.dataset.section === 'youtube'));
+    }
+    renderAll();
+  });
+});
+
+document.querySelectorAll('#globalSectionGroup .seg-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#globalSectionGroup .seg-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const sec = btn.dataset.section;
+    PHONE_IDS.forEach(id => {
+      states[id].section = sec;
+      states[id].subTab = 'all';
+    });
+    renderAll();
+  });
+});
+
+const btnLegacy = document.getElementById('btnToggleLegacy');
+const colLegacy = document.getElementById('colLegacy');
+const grid = document.getElementById('conceptsGrid');
+btnLegacy.addEventListener('click', () => {
+  const show = colLegacy.style.display === 'none';
+  colLegacy.style.display = show ? 'flex' : 'none';
+  grid.classList.toggle('with-current', show);
+  btnLegacy.classList.toggle('active', show);
+  if (show) renderPhone('legacy');
+});
+
+const btnInsets = document.getElementById('btnToggleInsets');
+btnInsets.addEventListener('click', () => {
+  const on = document.body.classList.toggle('show-insets');
+  btnInsets.classList.toggle('toggle-on', on);
+});
+
+// Subtle live playback progress ticker
+setInterval(() => {
+  let changed = false;
+  PHONE_IDS.forEach(id => {
+    const st = states[id];
+    if (st.playing && (id !== 'legacy' || colLegacy.style.display !== 'none')) {
+      const cur = getCurrentTrack(st);
+      st.progress += (0.4 * st.speed) / cur.dur;
+      if (st.progress >= 1) st.progress = 0;
+      drawAllWaveforms(id);
+      const bar = document.querySelector(`#phone-${id} .c1-mini-progress > i`);
+      if (bar) bar.style.width = `${Math.round(st.progress * 100)}%`;
+      changed = true;
+    }
+  });
+}, 400);
+
+// Initial render
+renderAll();
+</script>
+</body>
+</html>

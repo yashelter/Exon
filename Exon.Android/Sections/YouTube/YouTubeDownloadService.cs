@@ -690,9 +690,19 @@ public sealed class YouTubeDownloadService
 
             return audio == expectAudio && video == expectVideo;
         }
-        catch (Java.IO.IOException)
+        catch (Java.Lang.Exception)
         {
             return false;
+        }
+        finally
+        {
+            try
+            {
+                extractor.Release();
+            }
+            catch (Java.Lang.Exception)
+            {
+            }
         }
     }
 

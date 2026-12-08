@@ -234,38 +234,38 @@ public sealed class WaveformSeekBarView : View
             : Math.Clamp((float)_positionMs / _durationMs, 0f, 1f);
         float splitX = leftStart + (w * progressFraction);
 
-        // 1. Draw unplayed portion (clipped to right of splitX)
-        int saveUnplayed = canvas.Save();
-        canvas.ClipRect(splitX, PaddingTop, leftStart + w, PaddingTop + h);
-        DrawBars(canvas, leftStart, centerY, maxBarHeight, step, barWidth, cornerRadius, _unplayedPaint);
-        canvas.RestoreToCount(saveUnplayed);
-
-        // 2. Draw played portion (clipped to left of splitX)
-        int savePlayed = canvas.Save();
-        canvas.ClipRect(leftStart, PaddingTop, splitX, PaddingTop + h);
-        DrawBars(canvas, leftStart, centerY, maxBarHeight, step, barWidth, cornerRadius, _playedPaint);
-        canvas.RestoreToCount(savePlayed);
-
-        // 3. Draw crisp playhead indicator line
-        canvas.DrawLine(splitX, PaddingTop + (h * 0.06f), splitX, PaddingTop + (h * 0.94f), _cursorPaint);
-    }
-
-    private void DrawBars(
-        Canvas canvas,
-        float leftStart,
-        float centerY,
-        float maxBarHeight,
-        float step,
-        float barWidth,
-        float cornerRadius,
-        Paint paint)
-    {
         for (int i = 0; i < VisualBarCount; i++)
         {
             float x = leftStart + (i * step) + ((step - barWidth) * 0.5f);
+            float right = x + barWidth;
             float halfH = Math.Max(cornerRadius, (_normalizedBars[i] * maxBarHeight) * 0.5f);
-            canvas.DrawRoundRect(x, centerY - halfH, x + barWidth, centerY + halfH, cornerRadius, cornerRadius, paint);
+            float top = centerY - halfH;
+            float bottom = centerY + halfH;
+
+            if (right <= splitX)
+            {
+                canvas.DrawRoundRect(x, top, right, bottom, cornerRadius, cornerRadius, _playedPaint);
+            }
+            else if (x >= splitX)
+            {
+                canvas.DrawRoundRect(x, top, right, bottom, cornerRadius, cornerRadius, _unplayedPaint);
+            }
+            else
+            {
+                int savePlayed = canvas.Save();
+                canvas.ClipRect(x, top, splitX, bottom);
+                canvas.DrawRoundRect(x, top, right, bottom, cornerRadius, cornerRadius, _playedPaint);
+                canvas.RestoreToCount(savePlayed);
+
+                int saveUnplayed = canvas.Save();
+                canvas.ClipRect(splitX, top, right, bottom);
+                canvas.DrawRoundRect(x, top, right, bottom, cornerRadius, cornerRadius, _unplayedPaint);
+                canvas.RestoreToCount(saveUnplayed);
+            }
         }
+
+        // Draw crisp playhead indicator line
+        canvas.DrawLine(splitX, PaddingTop + (h * 0.06f), splitX, PaddingTop + (h * 0.94f), _cursorPaint);
     }
 
     public override bool OnTouchEvent(MotionEvent? e)
@@ -322,6 +322,12 @@ public sealed class WaveformSeekBarView : View
     protected override void OnWindowVisibilityChanged(ViewStates visibility)
     {
         base.OnWindowVisibilityChanged(visibility);
+        UpdateSchedule();
+    }
+
+    protected override void OnVisibilityChanged(View changedView, ViewStates visibility)
+    {
+        base.OnVisibilityChanged(changedView, visibility);
         UpdateSchedule();
     }
 

@@ -10,7 +10,6 @@ using Android.Util;
 using Exon.Android.Audio;
 using Exon.Android.Diagnostics;
 using Exon.Android.Playback;
-using Exon.Android.Sections.Local;
 using Exon.Android.Sections.Navidrome;
 using Exon.Android.Sections.YouTube;
 using Exon.Android.UI;
@@ -70,7 +69,7 @@ public sealed class ExonApp : Application
         AndroidEnvironment.UnhandledExceptionRaiser += (_, e) =>
         {
             ExonLog.Error("CrashGuard", $"Unhandled UI/JNI exception: {e.Exception?.Message}", e.Exception);
-            e.Handled = true;
+            ExonLog.Flush();
         };
 
         TaskScheduler.UnobservedTaskException += (_, e) =>
@@ -82,6 +81,7 @@ public sealed class ExonApp : Application
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             ExonLog.Error("CrashGuard", $"Unhandled domain exception: {e.ExceptionObject}", e.ExceptionObject as Exception);
+            ExonLog.Flush();
         };
     }
 }
@@ -97,7 +97,6 @@ public sealed class ExonServiceContainer
     public LocalWaveformExtractor WaveformExtractor { get; }
     public CoverArtLoader CoverArt { get; }
     public NavidromeSyncService Navidrome { get; }
-    public LocalFolderService LocalFolders { get; }
     public YouTubeDownloadService YouTube { get; }
     public YouTubeDownloadScheduler YouTubeDownloads { get; }
     public AppUpdateService AppUpdates { get; }
@@ -139,7 +138,7 @@ public sealed class ExonServiceContainer
         Navidrome = new NavidromeSyncService(Database, Subsonic, Companion, HttpClient, filesDir);
         Navidrome.LoadSavedCredentials();
 
-        LocalFolders = new LocalFolderService(appContext, Database);
+        YouTubeWebViewCookies.CleanupStaleFiles(cacheDir);
         YouTube = new YouTubeDownloadService(Database, WaveformExtractor, HttpClient, new YtDlpDownloadEngine(appContext, HttpClient), filesDir);
         YouTubeDownloads = new YouTubeDownloadScheduler(appContext, Database, YouTube);
         _ = Task.Run(YouTube.CleanUpInterruptedDownloads);

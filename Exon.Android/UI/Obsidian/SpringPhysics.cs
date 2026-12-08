@@ -75,6 +75,7 @@ public sealed class SpringFloat
 {
     private readonly SpringDriver _driver;
     private Action? _onSettled;
+    private bool _isActive;
 
     public float Value { get; private set; }
     public float Target { get; private set; }
@@ -96,6 +97,7 @@ public sealed class SpringFloat
 
     public void SetImmediate(float value)
     {
+        _isActive = false;
         IsDragging = false;
         Value = value;
         Target = value;
@@ -106,6 +108,7 @@ public sealed class SpringFloat
 
     public void BeginDrag()
     {
+        _isActive = false;
         IsDragging = true;
         Velocity = 0f;
         _onSettled = null;
@@ -113,6 +116,7 @@ public sealed class SpringFloat
 
     public void DragTo(float value)
     {
+        _isActive = false;
         IsDragging = true;
         Value = value;
         Target = value;
@@ -123,6 +127,7 @@ public sealed class SpringFloat
     public void AnimateTo(float target, float initialVelocity = 0f, Action? onSettled = null)
     {
         IsDragging = false;
+        _isActive = true;
         Target = target;
         if (MathF.Abs(initialVelocity) > 0.0001f)
             Velocity = initialVelocity;
@@ -132,26 +137,37 @@ public sealed class SpringFloat
 
     internal bool Step(float dt)
     {
-        if (IsDragging)
+        if (IsDragging || !_isActive)
+        {
+            _isActive = false;
             return false;
+        }
 
-        float force = -Stiffness * (Value - Target);
-        float damper = -Damping * Velocity;
-        Velocity += (force + damper) * dt;
-        Value += Velocity * dt;
+        const float maxSubStep = 1f / 240f;
+        float remaining = dt;
+        while (remaining > 0f)
+        {
+            float h = MathF.Min(remaining, maxSubStep);
+            float force = -Stiffness * (Value - Target);
+            float damper = -Damping * Velocity;
+            Velocity += (force + damper) * h;
+            Value += Velocity * h;
+            remaining -= h;
+        }
 
         if (MathF.Abs(Value - Target) < 0.0008f && MathF.Abs(Velocity) < 0.004f)
         {
             Value = Target;
             Velocity = 0f;
+            _isActive = false;
             OnChanged?.Invoke(Value);
             var cb = _onSettled;
             _onSettled = null;
             cb?.Invoke();
-            return false;
+            return _isActive;
         }
 
         OnChanged?.Invoke(Value);
-        return true;
+        return _isActive;
     }
 }

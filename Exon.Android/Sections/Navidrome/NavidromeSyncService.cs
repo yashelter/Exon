@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Exon.Android.Diagnostics;
+using Exon.Android.Security;
 using Exon.Core.Companion;
 using Exon.Core.Domain;
 using Exon.Core.Storage;
@@ -64,8 +65,18 @@ public sealed class NavidromeSyncService
     {
         string? url = _db.GetSetting("nav_url");
         string? user = _db.GetSetting("nav_user");
-        string? pass = _db.GetSetting("nav_pass");
+        string? rawPass = _db.GetSetting("nav_pass");
         string? compUrl = _db.GetSetting("companion_url");
+
+        string pass = AndroidSecretStore.Unprotect(rawPass);
+        if (!string.IsNullOrWhiteSpace(rawPass) &&
+            !AndroidSecretStore.IsProtected(rawPass) &&
+            !string.IsNullOrEmpty(pass))
+        {
+            string protectedPass = AndroidSecretStore.Protect(pass);
+            if (AndroidSecretStore.IsProtected(protectedPass))
+                _db.SetSetting("nav_pass", protectedPass);
+        }
 
         if (!string.IsNullOrWhiteSpace(url) &&
             !string.IsNullOrWhiteSpace(user) &&
@@ -93,7 +104,7 @@ public sealed class NavidromeSyncService
         {
             _db.SetSetting("nav_url", creds.NormalizedBaseUrl);
             _db.SetSetting("nav_user", username.Trim());
-            _db.SetSetting("nav_pass", password);
+            _db.SetSetting("nav_pass", AndroidSecretStore.Protect(password));
             if (!string.IsNullOrWhiteSpace(customCompanionUrl))
                 _db.SetSetting("companion_url", customCompanionUrl.Trim());
         }
@@ -134,6 +145,20 @@ public sealed class NavidromeSyncService
 
         _db.UpsertTracks(tracks, preserveLocalPaths: false);
 
+        if (tracks.Count > 0)
+        {
+            var validTrackIds = tracks.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+            var removedTracks = _db.DeleteMissingNavidromeTracks(validTrackIds);
+            foreach (var (removedId, localPath) in removedTracks)
+            {
+                if (!string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath))
+                {
+                    try { File.Delete(localPath); } catch { }
+                }
+                ExonApp.Services.Playback.RemoveTrackByIdFromQueue(removedId);
+            }
+        }
+
         SyncStatusChanged?.Invoke("Синхронизация плейлистов Navidrome...");
         var playlists = await _subsonic.GetPlaylistsAsync(ct).ConfigureAwait(false);
         var existingPinned = _db.GetPlaylists(MediaSection.Navidrome)
@@ -149,6 +174,12 @@ public sealed class NavidromeSyncService
             if (detail is not null && detail.Tracks.Count > 0)
                 _db.UpsertTracks(detail.Tracks, preserveLocalPaths: true);
             _db.SavePlaylist(summary, orderedIds);
+        }
+
+        if (tracks.Count > 0)
+        {
+            var validPlaylistIds = playlists.Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+            _db.DeleteMissingNavidromePlaylists(validPlaylistIds);
         }
 
         int deltaCount = 0;
@@ -512,6 +543,19 @@ public sealed class NavidromeSyncService
                         long unix = long.TryParse(act.PayloadJson, out long u) ? u : act.CreatedAtUnix;
                         await _subsonic.ScrobbleAsync(act.TargetId, DateTimeOffset.FromUnixTimeSeconds(unix), submission: true, ct)
                             .ConfigureAwait(false);
+                        break;
+                    case PendingActionType.CreatePlaylist:
+                        var localDetail = _db.GetPlaylistDetail(act.TargetId);
+                        string plName = !string.IsNullOrWhiteSpace(act.PayloadJson)
+                            ? act.PayloadJson
+                            : localDetail?.Summary.Name ?? "Плейлист";
+                        var songExtIds = localDetail?.Tracks.Select(t => t.ExternalId).ToList();
+                        var created = await _subsonic.CreatePlaylistAsync(plName, songExtIds, ct).ConfigureAwait(false);
+                        if (created is not null)
+                        {
+                            _db.SavePlaylist(created.Summary, created.Tracks.Select(t => t.Id).ToList());
+                            _db.DeletePlaylist(act.TargetId);
+                        }
                         break;
                     case PendingActionType.UpdatePlaylist:
                         await _subsonic.UpdatePlaylistAsync(act.TargetId, songIdsToAdd: new[] { act.PayloadJson }, ct: ct)

@@ -27,8 +27,9 @@ public sealed class YouTubeDownloadScheduler(
     private const string CHANNEL_ID = "youtube_downloads";
     private const int NOTIFICATION_OFFSET = 10_000;
     private const int MAX_NETWORK_RETRIES = 2;
-    private readonly ConcurrentDictionary<int, byte> _running = new();
+    private readonly ConcurrentDictionary<int, object> _running = new();
     private readonly ConcurrentDictionary<int, YouTubeDownloadProgress> _liveProgress = new();
+    private readonly object _scheduleSync = new();
     private volatile bool _channelCreated;
 
     public event Action<string>? Finished;
@@ -68,14 +69,21 @@ public sealed class YouTubeDownloadScheduler(
             return false;
         }
 
-        try
+        lock (_scheduleSync)
         {
-            Schedule(jobId.Value);
-        }
-        catch
-        {
-            database.RemoveYouTubeJob(jobId.Value);
-            throw;
+            IReadOnlyList<PendingYouTubeDownloadJob> pending = database.GetPendingYouTubeJobs();
+            if (_running.IsEmpty && pending.Count > 0 && pending[0].Id == jobId.Value)
+            {
+                try
+                {
+                    Schedule(jobId.Value);
+                }
+                catch
+                {
+                    database.RemoveYouTubeJob(jobId.Value);
+                    throw;
+                }
+            }
         }
         QueueChanged?.Invoke();
         return true;
@@ -83,31 +91,77 @@ public sealed class YouTubeDownloadScheduler(
 
     public void ReschedulePending()
     {
-        foreach (PendingYouTubeDownloadJob job in database.GetPendingYouTubeJobs())
+        lock (_scheduleSync)
         {
-            if (_running.ContainsKey(job.Id))
+            if (!_running.IsEmpty)
             {
-                continue;
+                return;
             }
 
+            IReadOnlyList<PendingYouTubeDownloadJob> pendingJobs = database.GetPendingYouTubeJobs();
+            if (pendingJobs.Count == 0)
+            {
+                return;
+            }
+
+            if (OperatingSystem.IsAndroidVersionAtLeast(34) && !IsProcessInForeground())
+            {
+                return;
+            }
+
+            PendingYouTubeDownloadJob head = pendingJobs[0];
             try
             {
-                if (OperatingSystem.IsAndroidVersionAtLeast(34) && job.Started)
+                if (OperatingSystem.IsAndroidVersionAtLeast(34) && head.Started)
                 {
-                    using JobInfo? pending = GetJobScheduler().GetPendingJob(job.Id);
+                    using JobInfo? pending = GetJobScheduler().GetPendingJob(head.Id);
                     if (pending is not null)
                     {
-                        continue;
+                        return;
                     }
                 }
 
-                Schedule(job.Id);
+                Schedule(head.Id);
             }
             catch (Exception ex) when (ex is Java.Lang.Exception or InvalidOperationException)
             {
-                ExonLog.Warn("YouTube", $"Could not restore download job {job.Id}.", ex);
+                ExonLog.Warn("YouTube", $"Could not restore download job {head.Id}.", ex);
             }
         }
+    }
+
+    internal void ScheduleNextPending()
+    {
+        lock (_scheduleSync)
+        {
+            if (!_running.IsEmpty)
+            {
+                return;
+            }
+
+            IReadOnlyList<PendingYouTubeDownloadJob> pendingJobs = database.GetPendingYouTubeJobs();
+            if (pendingJobs.Count == 0)
+            {
+                return;
+            }
+
+            PendingYouTubeDownloadJob next = pendingJobs[0];
+            try
+            {
+                Schedule(next.Id);
+            }
+            catch (Exception ex) when (ex is Java.Lang.Exception or InvalidOperationException)
+            {
+                ExonLog.Warn("YouTube", $"Could not schedule next queued download job {next.Id}.", ex);
+            }
+        }
+    }
+
+    private static bool IsProcessInForeground()
+    {
+        ActivityManager.RunningAppProcessInfo info = new();
+        ActivityManager.GetMyMemoryState(info);
+        return info.Importance <= Importance.ForegroundService;
     }
 
     private void Schedule(int id)
@@ -167,6 +221,19 @@ public sealed class YouTubeDownloadScheduler(
         ExonLog.Info("YouTube", $"Задание загрузки {id} отменено пользователем.");
         QueueChanged?.Invoke();
         Finished?.Invoke("Загрузка YouTube отменена.");
+        ScheduleNextPending();
+    }
+
+    internal void FailAndCleanupJob(int id, string message)
+    {
+        if (database.HasYouTubeJob(id))
+        {
+            database.RemoveYouTubeJob(id);
+            _liveProgress.TryRemove(id, out _);
+            QueueChanged?.Invoke();
+            Finished?.Invoke(message);
+        }
+        ScheduleNextPending();
     }
 
     private JobScheduler GetJobScheduler() =>
@@ -178,16 +245,20 @@ public sealed class YouTubeDownloadScheduler(
     internal async Task<bool> RunAsync(
         int id, IProgress<YouTubeDownloadProgress> progress, CancellationToken cancellationToken)
     {
-        if (!_running.TryAdd(id, 0))
+        object runToken = new();
+        if (!_running.TryAdd(id, runToken))
         {
             return true;
         }
 
+        bool scheduleNext = false;
+        int runCompleted = 0;
         try
         {
             YouTubeDownloadJob? job = database.StartYouTubeJob(id);
             if (job is null)
             {
+                scheduleNext = true;
                 return false;
             }
 
@@ -197,19 +268,44 @@ public sealed class YouTubeDownloadScheduler(
                 _liveProgress[id] = new YouTubeDownloadProgress("Загрузка...", 0);
                 QueueChanged?.Invoke();
 
-                var trackedProgress = new Progress<YouTubeDownloadProgress>(p =>
+                object progressSync = new();
+                long lastUiTicks = 0;
+                var trackedProgress = new CallbackProgress<YouTubeDownloadProgress>(p =>
                 {
-                    _liveProgress[id] = p;
+                    bool shouldNotifyUi = false;
+                    lock (progressSync)
+                    {
+                        if (Volatile.Read(ref runCompleted) != 0
+                            || !_running.TryGetValue(id, out object? activeToken)
+                            || !ReferenceEquals(activeToken, runToken))
+                        {
+                            return;
+                        }
+
+                        _liveProgress[id] = p;
+                        long nowTicks = Environment.TickCount64;
+                        if (p.Percent is null or 100 || nowTicks - lastUiTicks >= 200)
+                        {
+                            lastUiTicks = nowTicks;
+                            shouldNotifyUi = true;
+                        }
+                    }
+
                     progress.Report(p);
-                    QueueChanged?.Invoke();
+                    if (shouldNotifyUi)
+                    {
+                        QueueChanged?.Invoke();
+                    }
                 });
 
                 TrackDescriptor track = await downloader.DownloadAsync(job, trackedProgress, cancellationToken)
                     .ConfigureAwait(false);
+                Volatile.Write(ref runCompleted, 1);
                 _liveProgress.TryRemove(id, out _);
                 QueueChanged?.Invoke();
                 TrackCompleted?.Invoke(track);
                 Finished?.Invoke($"Готово: {track.Title}");
+                scheduleNext = true;
             }
             catch (YouTubeDownloadBusyException)
             {
@@ -217,7 +313,9 @@ public sealed class YouTubeDownloadScheduler(
             }
             catch (OperationCanceledException)
             {
-                return database.HasYouTubeJob(id);
+                bool stillPending = database.HasYouTubeJob(id);
+                scheduleNext = !stillPending;
+                return stillPending;
             }
             catch (Exception ex)
             {
@@ -239,14 +337,20 @@ public sealed class YouTubeDownloadScheduler(
                                 : "Ошибка YouTube — детали в Настройки → Логи.");
                     Finished?.Invoke(message);
                 }
+                scheduleNext = true;
             }
             return false;
         }
         finally
         {
-            _running.TryRemove(id, out _);
+            Volatile.Write(ref runCompleted, 1);
+            _running.TryRemove(new KeyValuePair<int, object>(id, runToken));
             _liveProgress.TryRemove(id, out _);
             QueueChanged?.Invoke();
+            if (scheduleNext)
+            {
+                ScheduleNextPending();
+            }
         }
     }
 
@@ -326,4 +430,9 @@ public sealed class YouTubeDownloadScheduler(
     }
 
     internal static int NotificationId(int jobId) => jobId + NOTIFICATION_OFFSET;
+}
+
+internal sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T>
+{
+    public void Report(T value) => onReport(value);
 }

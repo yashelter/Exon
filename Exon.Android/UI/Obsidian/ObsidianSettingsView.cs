@@ -4,6 +4,7 @@ using Android;
 using Android.Content;
 using Android.Content.PM;
 using Android.Graphics;
+using Android.Graphics.Drawables;
 using Android.Text;
 using Android.Text.Style;
 using Android.Views;
@@ -40,6 +41,7 @@ public sealed class ObsidianSettingsView : ScrollView
     private readonly TextView _chipLogsErrors;
     private readonly TextView _logConsoleText;
     private bool _errorsOnly;
+    private int _refreshGeneration;
 
     public event Action? ConfigureNavidromeClicked;
     public event Action? SyncNavidromeClicked;
@@ -68,7 +70,7 @@ public sealed class ObsidianSettingsView : ScrollView
         _updateButton = CreateActionPill(context, "Проверить обновления", ObsidianColors.AccentNavidrome, filled: true);
         _updateButton.Click += (_, _) => UpdateApplicationClicked?.Invoke();
         updateCard.AddView(_updateStatus);
-        updateCard.AddView(_updateButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(36)));
+        updateCard.AddView(_updateButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(48)));
         root.AddView(updateCard, CardParams());
 
         // ── 1. Navidrome + Companion + Offline Sync Card ─────────────────────
@@ -84,9 +86,9 @@ public sealed class ObsidianSettingsView : ScrollView
         _btnDownloadListCompact = CreateActionPill(context, "⬇ Скачать все", ObsidianColors.TextPrimary, filled: false);
         _btnDownloadListCompact.Click += (_, _) => ForceDownloadNavidromeListClicked?.Invoke();
 
-        navBtns.AddView(btnNavCfg, new LinearLayout.LayoutParams(0, Dp(36), 1f) { RightMargin = Dp(6) });
-        navBtns.AddView(btnNavSync, new LinearLayout.LayoutParams(0, Dp(36), 0.9f) { RightMargin = Dp(6) });
-        navBtns.AddView(_btnDownloadListCompact, new LinearLayout.LayoutParams(0, Dp(36), 1.25f));
+        navBtns.AddView(btnNavCfg, new LinearLayout.LayoutParams(0, Dp(48), 1f) { RightMargin = Dp(6) });
+        navBtns.AddView(btnNavSync, new LinearLayout.LayoutParams(0, Dp(48), 0.9f) { RightMargin = Dp(6) });
+        navBtns.AddView(_btnDownloadListCompact, new LinearLayout.LayoutParams(0, Dp(48), 1.25f));
         navCard.AddView(navBtns);
 
         _chkAutoDownloadOnSync = new CheckBox(context)
@@ -119,13 +121,13 @@ public sealed class ObsidianSettingsView : ScrollView
         btnYtUrl.Click += (_, _) => PasteYouTubeUrlClicked?.Invoke();
         var btnYtQuota = CreateActionPill(context, "Лимит кэша", ObsidianColors.AccentYouTube, filled: false);
         btnYtQuota.Click += (_, _) => ConfigureYouTubeQuotaClicked?.Invoke();
-        ytBtns1.AddView(btnYtUrl, new LinearLayout.LayoutParams(0, Dp(36), 1f) { RightMargin = Dp(8) });
-        ytBtns1.AddView(btnYtQuota, new LinearLayout.LayoutParams(0, Dp(36), 1f));
+        ytBtns1.AddView(btnYtUrl, new LinearLayout.LayoutParams(0, Dp(48), 1f) { RightMargin = Dp(8) });
+        ytBtns1.AddView(btnYtQuota, new LinearLayout.LayoutParams(0, Dp(48), 1f));
         ytCard.AddView(ytBtns1);
 
         var btnYtDlp = CreateActionPill(context, "Обновить локальный экстрактор yt-dlp", ObsidianColors.TextMuted, filled: false);
         btnYtDlp.Click += (_, _) => UpdateYtDlpClicked?.Invoke();
-        ytCard.AddView(btnYtDlp, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(34)) { TopMargin = Dp(8) });
+        ytCard.AddView(btnYtDlp, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(48)) { TopMargin = Dp(2) });
         root.AddView(ytCard, CardParams());
 
         // ── 3. Playback & Permissions Card ───────────────────────────────────
@@ -149,10 +151,10 @@ public sealed class ObsidianSettingsView : ScrollView
         _btnSpeed = CreateActionPill(context, "1.0x", ObsidianColors.TextMuted, filled: false);
         _btnSpeed.Click += (_, _) => SpeedPickerClicked?.Invoke();
 
-        audioBtns.AddView(_btnToggleRg, new LinearLayout.LayoutParams(0, Dp(34), 1.25f) { RightMargin = Dp(6) });
-        audioBtns.AddView(_btnToggleSmart, new LinearLayout.LayoutParams(0, Dp(34), 1.15f) { RightMargin = Dp(6) });
-        audioBtns.AddView(_btnSpeed, new LinearLayout.LayoutParams(0, Dp(34), 0.7f));
-        audioCard.AddView(audioBtns, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(10) });
+        audioBtns.AddView(_btnToggleRg, new LinearLayout.LayoutParams(0, Dp(48), 1.25f) { RightMargin = Dp(6) });
+        audioBtns.AddView(_btnToggleSmart, new LinearLayout.LayoutParams(0, Dp(48), 1.15f) { RightMargin = Dp(6) });
+        audioBtns.AddView(_btnSpeed, new LinearLayout.LayoutParams(0, Dp(48), 0.7f));
+        audioCard.AddView(audioBtns, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(4) });
 
         _lblPermNotif = CreateStatusRow(context, audioCard, "Уведомления плеера и загрузок");
         var permRow = CreateButtonRow(context);
@@ -160,8 +162,8 @@ public sealed class ObsidianSettingsView : ScrollView
         btnReqPerm.Click += (_, _) => RequestPermissionsClicked?.Invoke();
         var btnSysPerm = CreateActionPill(context, "Настройки Android", ObsidianColors.TextMuted, filled: false);
         btnSysPerm.Click += (_, _) => OpenAppPermissionsSettingsClicked?.Invoke();
-        permRow.AddView(btnReqPerm, new LinearLayout.LayoutParams(0, Dp(34), 1f) { RightMargin = Dp(6) });
-        permRow.AddView(btnSysPerm, new LinearLayout.LayoutParams(0, Dp(34), 1f));
+        permRow.AddView(btnReqPerm, new LinearLayout.LayoutParams(0, Dp(48), 1f) { RightMargin = Dp(6) });
+        permRow.AddView(btnSysPerm, new LinearLayout.LayoutParams(0, Dp(48), 1f));
         audioCard.AddView(permRow);
         root.AddView(audioCard, CardParams());
 
@@ -174,8 +176,8 @@ public sealed class ObsidianSettingsView : ScrollView
         _chipLogsErrors = CreateActionPill(context, "Только ошибки (0)", ObsidianColors.HeartRose, filled: false);
         _chipLogsAll.Click += (_, _) => { _errorsOnly = false; RefreshLogs(); };
         _chipLogsErrors.Click += (_, _) => { _errorsOnly = true; RefreshLogs(); };
-        filterRow.AddView(_chipLogsAll, new LinearLayout.LayoutParams(0, Dp(34), 1f) { RightMargin = Dp(6) });
-        filterRow.AddView(_chipLogsErrors, new LinearLayout.LayoutParams(0, Dp(34), 1.2f));
+        filterRow.AddView(_chipLogsAll, new LinearLayout.LayoutParams(0, Dp(48), 1f) { RightMargin = Dp(6) });
+        filterRow.AddView(_chipLogsErrors, new LinearLayout.LayoutParams(0, Dp(48), 1.2f));
         logCard.AddView(filterRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
 
         var copyRow = new LinearLayout(context) { Orientation = Orientation.Horizontal };
@@ -187,7 +189,18 @@ public sealed class ObsidianSettingsView : ScrollView
         var btnCopyAll = CreateIconActionPill(context, Resource.Drawable.ic_copy, "Все логи", ObsidianColors.AccentNavidrome, filled: false);
         btnCopyAll.Click += (_, _) => CopyLogsToClipboard(errorsOnly: false);
 
-        var btnClearLogs = CreateIconButton(context, Resource.Drawable.ic_trash);
+        var (btnClearLogs, _, clearW, clearH) = ObsidianUiFactory.CreateRoundedIconButton(
+            context,
+            Resource.Drawable.ic_trash,
+            visualWidthDp: 38,
+            visualHeightDp: 38,
+            iconSizeDp: 16,
+            cornerRadiusDp: 10f,
+            fill: Color.ParseColor("#12FFFFFF"),
+            stroke: ObsidianColors.BorderSubtle,
+            strokeWidthPx: Math.Max(1, Dp(1)),
+            iconTint: ObsidianColors.TextMuted,
+            contentDescription: "Очистить логи");
         btnClearLogs.Click += (_, _) =>
         {
             ExonLog.Clear();
@@ -195,9 +208,9 @@ public sealed class ObsidianSettingsView : ScrollView
             ToastRequested?.Invoke("Логи очищены");
         };
 
-        copyRow.AddView(btnCopyErrors, new LinearLayout.LayoutParams(0, Dp(38), 1.35f) { RightMargin = Dp(6) });
-        copyRow.AddView(btnCopyAll, new LinearLayout.LayoutParams(0, Dp(38), 1f) { RightMargin = Dp(6) });
-        copyRow.AddView(btnClearLogs, new LinearLayout.LayoutParams(Dp(38), Dp(38)));
+        copyRow.AddView(btnCopyErrors, new LinearLayout.LayoutParams(0, Dp(48), 1.35f) { RightMargin = Dp(6) });
+        copyRow.AddView(btnCopyAll, new LinearLayout.LayoutParams(0, Dp(48), 1f) { RightMargin = Dp(6) });
+        copyRow.AddView(btnClearLogs, new LinearLayout.LayoutParams(clearW, clearH));
         logCard.AddView(copyRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(10) });
 
         var consoleBox = new ScrollView(context)
@@ -228,34 +241,12 @@ public sealed class ObsidianSettingsView : ScrollView
         if (Context is null) return;
         RefreshAppUpdate();
 
-        string? url = _svc.Database.GetSetting("nav_url");
-        string? user = _svc.Database.GetSetting("nav_user");
-        var navTracks = _svc.Database.GetTracks(MediaSection.Navidrome);
-        int dlCount = navTracks.Count(t => t.IsDownloadedLocally);
-        _lblNavStatus.Text = _svc.Navidrome.IsConfigured
-            ? $"{url} ({user}) · Офлайн: {dlCount}/{navTracks.Count}"
-            : "Сервер не настроен — нажми «Сервер»";
-
-        if (_chkAutoDownloadOnSync.Checked != _svc.Navidrome.AutoDownloadOnSync)
-            _chkAutoDownloadOnSync.Checked = _svc.Navidrome.AutoDownloadOnSync;
-
-        int missing = navTracks.Count - dlCount;
-        _btnDownloadListCompact.Text = missing > 0 ? $"⬇ Скачать ({missing})" : "⟳ Перекачать";
-
         bool hasNotif = !OperatingSystem.IsAndroidVersionAtLeast(33)
             || Context.CheckSelfPermission(Manifest.Permission.PostNotifications) == Permission.Granted;
         SetStatusBadge(_lblPermNotif, hasNotif, hasNotif ? "✓ Выдано" : "✗ Не выдано");
 
-        long usedMb = _svc.YouTube.GetCacheUsageBytes() / (1024L * 1024L);
-        int limitGb = _svc.YouTube.GetQuotaLimitGb();
-        int jobs = _svc.YouTubeDownloads.GetQueueSnapshot().Count;
-        bool ytSignedIn = Exon.Android.Sections.YouTube.YouTubeWebViewCookies.HasAuthenticatedSession();
-        string ytSession = ytSignedIn
-            ? "Сессия: вход выполнен ✓ (yt-dlp)"
-            : "Сессия: гость (YoutubeExplode)";
-        _lblYtStatus.Text = jobs > 0
-            ? $"Кэш: {usedMb} МБ / {limitGb} ГБ · В очереди: {jobs} · {ytSession}"
-            : $"Кэш YouTube: {usedMb} МБ / {limitGb} ГБ · {ytSession}";
+        if (_chkAutoDownloadOnSync.Checked != _svc.Navidrome.AutoDownloadOnSync)
+            _chkAutoDownloadOnSync.Checked = _svc.Navidrome.AutoDownloadOnSync;
 
         bool rg = _svc.Playback.IsReplayGainEnabled;
         _btnToggleRg.Text = rg ? "ReplayGain: ON" : "ReplayGain: OFF";
@@ -268,6 +259,41 @@ public sealed class ObsidianSettingsView : ScrollView
         _btnSpeed.Text = $"{_svc.Playback.PlaybackSpeed:0.##}x";
 
         RefreshLogs();
+
+        int gen = Interlocked.Increment(ref _refreshGeneration);
+        _ = Task.Run(() =>
+        {
+            string? url = _svc.Database.GetSetting("nav_url");
+            string? user = _svc.Database.GetSetting("nav_user");
+            var navTracks = _svc.Database.GetTracks(MediaSection.Navidrome);
+            int dlCount = navTracks.Count(t => t.IsDownloadedLocally);
+            int totalNav = navTracks.Count;
+
+            long usedMb = _svc.YouTube.GetCacheUsageBytes() / (1024L * 1024L);
+            int limitGb = _svc.YouTube.GetQuotaLimitGb();
+            int jobs = _svc.YouTubeDownloads.GetQueueSnapshot().Count;
+            bool ytSignedIn = Exon.Android.Sections.YouTube.YouTubeWebViewCookies.HasAuthenticatedSession();
+
+            Post(() =>
+            {
+                if (Context is null || gen != Volatile.Read(ref _refreshGeneration))
+                    return;
+
+                _lblNavStatus.Text = _svc.Navidrome.IsConfigured
+                    ? $"{url} ({user}) · Офлайн: {dlCount}/{totalNav}"
+                    : "Сервер не настроен — нажми «Сервер»";
+
+                int missing = totalNav - dlCount;
+                _btnDownloadListCompact.Text = missing > 0 ? $"⬇ Скачать ({missing})" : "⟳ Перекачать";
+
+                string ytSession = ytSignedIn
+                    ? "Сессия: вход выполнен ✓ (yt-dlp)"
+                    : "Сессия: гость (YoutubeExplode)";
+                _lblYtStatus.Text = jobs > 0
+                    ? $"Кэш: {usedMb} МБ / {limitGb} ГБ · В очереди: {jobs} · {ytSession}"
+                    : $"Кэш YouTube: {usedMb} МБ / {limitGb} ГБ · {ytSession}";
+            });
+        });
     }
 
     public void RefreshAppUpdate()
@@ -409,16 +435,8 @@ public sealed class ObsidianSettingsView : ScrollView
 
     private TextView CreateActionPill(Context ctx, string text, Color accent, bool filled)
     {
-        var tv = new TextView(ctx)
-        {
-            Text = text,
-            TextSize = 11.5f,
-            Typeface = Typeface.DefaultBold,
-            Gravity = GravityFlags.Center,
-            Clickable = true
-        };
-        tv.SetSingleLine(true);
-        tv.SetPadding(Dp(9), 0, Dp(9), 0);
+        var tv = ObsidianUiFactory.CreatePillButton(
+            ctx, text, textSizeSp: 11.5f, horizontalPaddingDp: 9, contentDescription: text, visualHeightDp: 36);
         StyleActionPill(tv, accent, filled);
         return tv;
     }
@@ -427,31 +445,40 @@ public sealed class ObsidianSettingsView : ScrollView
     {
         if (filled)
         {
-            tv.Background = ObsidianColors.RoundedRect(accent, Dp(10));
-            tv.SetTextColor(ObsidianColors.BgCanvas);
+            ObsidianUiFactory.StylePill(tv, accent, ObsidianColors.BgCanvas, cornerRadiusDp: 10f);
         }
         else
         {
-            tv.Background = ObsidianColors.RoundedRect(
+            ObsidianUiFactory.StylePill(
+                tv,
                 Color.ParseColor("#12FFFFFF"),
-                Dp(10),
-                ObsidianColors.WithAlpha(accent, 85),
-                Math.Max(1, Dp(1)));
-            tv.SetTextColor(ObsidianColors.TextPrimary);
+                ObsidianColors.TextPrimary,
+                cornerRadiusDp: 10f,
+                stroke: ObsidianColors.WithAlpha(accent, 85),
+                strokeWidthPx: Math.Max(1, Dp(1)));
         }
     }
 
     private LinearLayout CreateIconActionPill(Context ctx, int iconRes, string text, Color accent, bool filled)
     {
-        var row = new LinearLayout(ctx) { Orientation = Orientation.Horizontal, Clickable = true };
+        int insetY = Dp(5);
+        var row = new LinearLayout(ctx)
+        {
+            Orientation = Orientation.Horizontal,
+            Clickable = true,
+            Focusable = true,
+            ContentDescription = text
+        };
         row.SetGravity(GravityFlags.Center);
-        row.SetPadding(Dp(10), 0, Dp(10), 0);
-        row.Background = filled
+        row.SetMinimumHeight(Dp(48));
+        row.SetPadding(Dp(10), insetY, Dp(10), insetY);
+        Drawable shape = filled
             ? ObsidianColors.RoundedRect(accent, Dp(10))
             : ObsidianColors.RoundedRect(Color.ParseColor("#12FFFFFF"), Dp(10), ObsidianColors.WithAlpha(accent, 90), Math.Max(1, Dp(1)));
+        row.Background = ObsidianUiFactory.WithRipple(new global::Android.Graphics.Drawables.InsetDrawable(shape, 0, insetY, 0, insetY));
 
         Color fg = filled ? ObsidianColors.BgCanvas : ObsidianColors.TextPrimary;
-        var iv = new ImageView(ctx);
+        var iv = new ImageView(ctx) { ImportantForAccessibility = ImportantForAccessibility.No };
         iv.SetImageResource(iconRes);
         iv.SetColorFilter(fg, PorterDuff.Mode.SrcIn);
         var tv = new TextView(ctx) { Text = text, TextSize = 11.5f, Typeface = Typeface.DefaultBold };
@@ -463,21 +490,7 @@ public sealed class ObsidianSettingsView : ScrollView
         return row;
     }
 
-    private FrameLayout CreateIconButton(Context ctx, int iconRes)
-    {
-        var host = new FrameLayout(ctx)
-        {
-            Clickable = true,
-            Background = ObsidianColors.RoundedRect(Color.ParseColor("#12FFFFFF"), Dp(10), ObsidianColors.BorderSubtle, Math.Max(1, Dp(1)))
-        };
-        var iv = new ImageView(ctx);
-        iv.SetImageResource(iconRes);
-        iv.SetColorFilter(ObsidianColors.TextMuted, PorterDuff.Mode.SrcIn);
-        host.AddView(iv, new LayoutParams(Dp(16), Dp(16), GravityFlags.Center));
-        return host;
-    }
-
     private LinearLayout.LayoutParams CardParams() => new(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(12) };
 
-    private int Dp(float v) => (int)MathF.Round(v * _density);
+    private int Dp(float v) => ObsidianUiFactory.Dp(_density, v);
 }
