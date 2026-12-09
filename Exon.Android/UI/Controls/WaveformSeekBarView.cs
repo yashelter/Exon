@@ -70,6 +70,12 @@ public sealed class WaveformSeekBarView : View
         Invalidate();
     }
 
+    public void SetUnplayedColor(Color unplayedColor)
+    {
+        _unplayedPaint.Color = unplayedColor;
+        Invalidate();
+    }
+
     public void BindPositionProvider(Func<(long PositionMs, long DurationMs, bool IsPlaying)> provider)
     {
         _playbackPositionProvider = provider;

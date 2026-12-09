@@ -1,0 +1,11 @@
+<metadata>
+  <attr path="/api/package[@name='com.yausername.aria2c']" name="managedName">Com.Yausername.Aria2cBinding</attr>
+  <remove-node path="/api/package[@name='com.yausername.aria2c']/class[@name='Aria2c']/field[@name='INSTANCE']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL']/field[@name='INSTANCE']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL']/method[@name='updateYoutubeDL']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL.UpdateChannel']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL.UpdateChannel.Companion']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL.UpdateChannel.MASTER']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL.UpdateChannel.NIGHTLY']" />
+  <remove-node path="/api/package[@name='com.yausername.youtubedl_android']/class[@name='YoutubeDL.UpdateChannel.STABLE']" />
+</metadata>

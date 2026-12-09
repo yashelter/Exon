@@ -132,15 +132,15 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         _streamCache = new SimpleCache(new Java.IO.File(cacheDir), evictor, dbProvider);
 
         var httpFactory = new DefaultHttpDataSource.Factory()
-            .SetAllowCrossProtocolRedirects(true)
-            .SetConnectTimeoutMs(15_000)
-            .SetReadTimeoutMs(30_000)
-            .SetUserAgent("Exon/1.1 (.NET 10 Android)");
+            .SetAllowCrossProtocolRedirects(true)!
+            .SetConnectTimeoutMs(15_000)!
+            .SetReadTimeoutMs(30_000)!
+            .SetUserAgent("Exon/1.1 (.NET 10 Android)")!;
 
-        _localDataSourceFactory = new DefaultDataSource.Factory(context, httpFactory!);
+        _localDataSourceFactory = new DefaultDataSource.Factory(context, httpFactory);
         _cachedDataSourceFactory = new CacheDataSource.Factory()
-            .SetCache(_streamCache)
-            .SetUpstreamDataSourceFactory(_localDataSourceFactory)
+            .SetCache(_streamCache)!
+            .SetUpstreamDataSourceFactory(_localDataSourceFactory)!
             .SetFlags(CacheDataSource.FlagIgnoreCacheOnError)!;
 
         var audioAttrs = new AudioAttributes.Builder()
@@ -1132,9 +1132,13 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                                 _activeQueue[liveIdx].Id == track.Id)
                             {
                                 var curItem = _player.GetMediaItemAt(liveIdx);
-                                var enrichedMeta = BuildMediaMetadata(track, artBytes);
-                                var updatedItem = curItem.BuildUpon()!.SetMediaMetadata(enrichedMeta)!.Build()!;
-                                _player.ReplaceMediaItem(liveIdx, updatedItem);
+                                if (curItem is not null)
+                                {
+                                    var enrichedMeta = BuildMediaMetadata(track, artBytes);
+                                    var updatedItem = curItem.BuildUpon()?.SetMediaMetadata(enrichedMeta)?.Build();
+                                    if (updatedItem is not null)
+                                        _player.ReplaceMediaItem(liveIdx, updatedItem);
+                                }
                             }
                         }
                         catch { }
@@ -1429,8 +1433,8 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 .Build()!;
 
             return new MergingMediaSource(
-                localFactory.CreateMediaSource(videoItem),
-                localFactory.CreateMediaSource(audioItem));
+                localFactory.CreateMediaSource(videoItem)!,
+                localFactory.CreateMediaSource(audioItem)!);
         }
 
         // 2. Local or offline-downloaded file
@@ -1441,7 +1445,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
                 .SetUri(global::Android.Net.Uri.FromFile(new Java.IO.File(track.LocalFilePath)))!
                 .SetMediaMetadata(metadata)!
                 .Build()!;
-            return new ProgressiveMediaSource.Factory(_localDataSourceFactory).CreateMediaSource(localItem);
+            return new ProgressiveMediaSource.Factory(_localDataSourceFactory).CreateMediaSource(localItem)!;
         }
 
         // 3. Navidrome lossless Direct Play stream
@@ -1453,7 +1457,7 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
             .SetMediaMetadata(metadata)!
             .Build()!;
 
-        return new ProgressiveMediaSource.Factory(_cachedDataSourceFactory).CreateMediaSource(netItem);
+        return new ProgressiveMediaSource.Factory(_cachedDataSourceFactory).CreateMediaSource(netItem)!;
     }
 
     private void PersistCurrentSectionState(bool synchronous = false)

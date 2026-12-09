@@ -42,7 +42,7 @@ public sealed class ShareReceiverActivity : Activity
         };
 
         new AlertDialog.Builder(this)
-            .SetTitle($"Скачать с YouTube ({videoId})")
+            .SetTitle($"Скачать с YouTube ({videoId})")!
             .SetItems(options, (_, args) =>
             {
                 YouTubeDownloadQuality quality = args.Which switch
@@ -64,8 +64,8 @@ public sealed class ShareReceiverActivity : Activity
                     Toast.MakeText(this, "Ошибка YouTube — детали в Настройки → Логи", ToastLength.Short)?.Show();
                 }
                 Finish();
-            })
-            .SetOnCancelListener(new FinishOnCancel(this))
+            })!
+            .SetOnCancelListener(new FinishOnCancel(this))!
             .Show();
     }
 

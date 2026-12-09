@@ -192,9 +192,9 @@ public sealed class YouTubeDownloadScheduler(
 
         using ComponentName service = new(context, Java.Lang.Class.FromType(typeof(YouTubeTransferJobService)));
         using JobInfo job = new JobInfo.Builder(id, service)
-            .SetRequiredNetworkType(global::Android.App.Job.NetworkType.Any)
-            .SetUserInitiated(true)
-            .Build();
+            .SetRequiredNetworkType(global::Android.App.Job.NetworkType.Any)!
+            .SetUserInitiated(true)!
+            .Build()!;
         if (jobs.Schedule(job) != JobScheduler.ResultSuccess)
         {
             throw new InvalidOperationException("Android не смог запланировать загрузку YouTube.");

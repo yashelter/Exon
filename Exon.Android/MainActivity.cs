@@ -178,6 +178,7 @@ public sealed class MainActivity : AppCompatActivity
 
         ConfigureEdgeToEdge();
         BuildObsidianLayout();
+        OnBackPressedDispatcher.AddCallback(this, new MainBackPressedCallback(this));
         ApplySystemInsetsListener();
         WireServiceEvents();
         RequestStartupPermissionsIfNeeded();
@@ -306,30 +307,30 @@ public sealed class MainActivity : AppCompatActivity
         base.OnDestroy();
     }
 
-    public override void OnBackPressed()
+    private bool HandleBackNavigation()
     {
         if (_queueOverlay.Visibility == ViewStates.Visible)
         {
             ShowQueueOverlay(false);
-            return;
+            return true;
         }
 
         if (_isFullPlayerExpanded || _sheetSpring.Value > 0.15f)
         {
             SetFullPlayerExpanded(false);
-            return;
+            return true;
         }
 
         if (_isSettingsTabActive)
         {
             OpenSectionOrSettingsTab(SectionToNavTab(_svc.Playback.ActiveSection));
-            return;
+            return true;
         }
 
         if (_searchOpen)
         {
             ToggleSearchDrawer(false);
-            return;
+            return true;
         }
 
         if (_svc.Playback.ActiveSection == MediaSection.YouTube &&
@@ -337,31 +338,48 @@ public sealed class MainActivity : AppCompatActivity
             _ytBrowserView.CanNavigateBack)
         {
             _ytBrowserView.NavigateBack();
-            return;
+            return true;
         }
 
         if (_openedPlaylist is not null)
         {
             _openedPlaylist = null;
             RefreshListContent();
-            return;
+            return true;
         }
 
         if (_svc.Playback.GetLiveProgress().IsPlaying)
         {
             MoveTaskToBack(true);
-            return;
+            return true;
         }
 
-        base.OnBackPressed();
+        return false;
+    }
+
+    private sealed class MainBackPressedCallback(MainActivity activity)
+        : global::AndroidX.Activity.OnBackPressedCallback(true)
+    {
+        public override void HandleOnBackPressed()
+        {
+            if (activity.HandleBackNavigation())
+                return;
+
+            Enabled = false;
+            activity.OnBackPressedDispatcher.OnBackPressed();
+            Enabled = true;
+        }
     }
 
     private void ConfigureEdgeToEdge()
     {
         if (Window is null) return;
         WindowCompat.SetDecorFitsSystemWindows(Window, false);
-        Window.SetStatusBarColor(Color.Transparent);
-        Window.SetNavigationBarColor(Color.Transparent);
+        if (!OperatingSystem.IsAndroidVersionAtLeast(35))
+        {
+            Window.SetStatusBarColor(Color.Transparent);
+            Window.SetNavigationBarColor(Color.Transparent);
+        }
 
         var controller = WindowCompat.GetInsetsController(Window, Window.DecorView);
         if (controller is not null)
@@ -2254,7 +2272,7 @@ public sealed class MainActivity : AppCompatActivity
             };
 
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Офлайн-загрузка Navidrome")
+            .SetTitle("Офлайн-загрузка Navidrome")!
             .SetItems(choices, (_, e) =>
             {
                 bool forceAll = missing == 0 || e.Which == 1;
@@ -2267,8 +2285,8 @@ public sealed class MainActivity : AppCompatActivity
                         _settingsView.RefreshState();
                     });
                 });
-            })
-            .SetNegativeButton("Отмена", (_, _) => { })
+            })!
+            .SetNegativeButton("Отмена", (_, _) => { })!
             .Show();
     }
 
@@ -2319,9 +2337,9 @@ public sealed class MainActivity : AppCompatActivity
         container.AddView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(320)));
 
         var dlg = new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Добавить трек в очередь")
-            .SetView(container)
-            .SetNegativeButton("Закрыть", (_, _) => { })
+            .SetTitle("Добавить трек в очередь")!
+            .SetView(container)!
+            .SetNegativeButton("Закрыть", (_, _) => { })!
             .Create()!;
 
         listView.ItemClick += (_, e) =>
@@ -2331,14 +2349,14 @@ public sealed class MainActivity : AppCompatActivity
             dlg.Dismiss();
 
             new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-                .SetTitle(picked.Title)
+                .SetTitle(picked.Title)!
                 .SetItems(new[] { "➕ Поставить следующим", "➕ В конец очереди" }, (_, choice) =>
                 {
                     bool playNext = choice.Which == 0;
                     _svc.Playback.AddToQueue(picked, playNext);
                     _queueOverlay.RefreshQueue();
                     ShowToast(playNext ? $"Следующим: {picked.Title}" : $"В конец очереди: {picked.Title}");
-                })
+                })!
                 .Show();
         };
 
@@ -2366,8 +2384,8 @@ public sealed class MainActivity : AppCompatActivity
         layout.AddView(compBox);
 
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Navidrome + Companion")
-            .SetView(layout)
+            .SetTitle("Navidrome + Companion")!
+            .SetView(layout)!
             .SetPositiveButton("Сохранить и синк", (_, _) =>
             {
                 string u = urlBox.Text ?? string.Empty;
@@ -2399,7 +2417,7 @@ public sealed class MainActivity : AppCompatActivity
                         RunOnUiThread(() => ShowToast($"Ошибка сети: {ex.Message}"));
                     }
                 });
-            })
+            })!
             .SetNeutralButton("Синхронизировать", (_, _) =>
             {
                 if (_svc.Navidrome.IsConfigured)
@@ -2417,8 +2435,8 @@ public sealed class MainActivity : AppCompatActivity
                         }
                     });
                 }
-            })
-            .SetNegativeButton("Отмена", (_, _) => { })
+            })!
+            .SetNegativeButton("Отмена", (_, _) => { })!
             .Show();
     }
 
@@ -2489,11 +2507,11 @@ public sealed class MainActivity : AppCompatActivity
     {
         var input = new EditText(this) { Hint = "https://youtu.be/..." };
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Скачать с YouTube")
-            .SetView(input)
-            .SetPositiveButton("Видео до 1080p", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.Video1080p))
-            .SetNeutralButton("Только аудио", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.AudioOnlyOpus))
-            .SetNegativeButton("До 720p", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.Video720p))
+            .SetTitle("Скачать с YouTube")!
+            .SetView(input)!
+            .SetPositiveButton("Видео до 1080p", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.Video1080p))!
+            .SetNeutralButton("Только аудио", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.AudioOnlyOpus))!
+            .SetNegativeButton("До 720p", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.Video720p))!
             .Show();
     }
 
@@ -2501,13 +2519,13 @@ public sealed class MainActivity : AppCompatActivity
     {
         int[] quotas = { 2, 5, 10, 20, 50 };
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Лимит хранилища YouTube")
+            .SetTitle("Лимит хранилища YouTube")!
             .SetItems(quotas.Select(q => $"{q} ГБ").ToArray(), (_, e) =>
             {
                 _svc.YouTube.SetQuotaLimitGb(quotas[e.Which]);
                 RefreshAllUi(false);
                 _settingsView.RefreshState();
-            })
+            })!
             .Show();
     }
 
@@ -2534,8 +2552,8 @@ public sealed class MainActivity : AppCompatActivity
     {
         var input = new EditText(this) { Hint = "Название нового плейлиста" };
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle($"Новый плейлист ({GetSectionDisplayName(section)})")
-            .SetView(input)
+            .SetTitle($"Новый плейлист ({GetSectionDisplayName(section)})")!
+            .SetView(input)!
             .SetPositiveButton("Создать", (_, _) =>
             {
                 string name = input.Text?.Trim() ?? string.Empty;
@@ -2549,8 +2567,8 @@ public sealed class MainActivity : AppCompatActivity
                     }
                     RunOnUiThread(() => RefreshAllUi(false));
                 });
-            })
-            .SetNegativeButton("Отмена", (_, _) => { })
+            })!
+            .SetNegativeButton("Отмена", (_, _) => { })!
             .Show();
     }
 
@@ -2597,16 +2615,16 @@ public sealed class MainActivity : AppCompatActivity
         }
 
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle(track.Title)
-            .SetItems(actions.Select(a => a.Label).ToArray(), (_, e) => actions[e.Which].Run())
+            .SetTitle(track.Title)!
+            .SetItems(actions.Select(a => a.Label).ToArray(), (_, e) => actions[e.Which].Run())!
             .Show();
     }
 
     private void ConfirmDeleteNavidromeTrack(TrackDescriptor track)
     {
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Удалить трек навсегда?")
-            .SetMessage($"«{track.Title}» будет удалён одновременно с телефона и с сервера Navidrome.")
+            .SetTitle("Удалить трек навсегда?")!
+            .SetMessage($"«{track.Title}» будет удалён одновременно с телефона и с сервера Navidrome.")!
             .SetPositiveButton("Удалить", (_, _) =>
             {
                 ShowToast($"Удаление: {track.Title}...");
@@ -2621,16 +2639,16 @@ public sealed class MainActivity : AppCompatActivity
                         _settingsView.RefreshState();
                     });
                 });
-            })
-            .SetNegativeButton("Отмена", (_, _) => { })
+            })!
+            .SetNegativeButton("Отмена", (_, _) => { })!
             .Show();
     }
 
     private void ConfirmDeleteYouTubeTrack(TrackDescriptor track)
     {
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Удалить ролик?")
-            .SetMessage($"Удалить «{track.Title}» с устройства?")
+            .SetTitle("Удалить ролик?")!
+            .SetMessage($"Удалить «{track.Title}» с устройства?")!
             .SetPositiveButton("Удалить", (_, _) =>
             {
                 _svc.Playback.RemoveTrackByIdFromQueue(track.Id);
@@ -2638,8 +2656,8 @@ public sealed class MainActivity : AppCompatActivity
                 ShowToast($"Удалено: {track.Title}");
                 RefreshAllUi(false);
                 _settingsView.RefreshState();
-            })
-            .SetNegativeButton("Отмена", (_, _) => { })
+            })!
+            .SetNegativeButton("Отмена", (_, _) => { })!
             .Show();
     }
 
@@ -2653,7 +2671,7 @@ public sealed class MainActivity : AppCompatActivity
         }
 
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Добавить в плейлист")
+            .SetTitle("Добавить в плейлист")!
             .SetItems(playlists.Select(p => p.Name).ToArray(), (_, e) =>
             {
                 var chosen = playlists[e.Which];
@@ -2672,7 +2690,7 @@ public sealed class MainActivity : AppCompatActivity
                     }
                     RunOnUiThread(() => ShowToast($"Добавлено в «{chosen.Name}»"));
                 });
-            })
+            })!
             .Show();
     }
 
@@ -2708,8 +2726,8 @@ public sealed class MainActivity : AppCompatActivity
         }));
 
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle(playlist.Name)
-            .SetItems(actions.Select(a => a.Label).ToArray(), (_, e) => actions[e.Which].Run())
+            .SetTitle(playlist.Name)!
+            .SetItems(actions.Select(a => a.Label).ToArray(), (_, e) => actions[e.Which].Run())!
             .Show();
     }
 
@@ -2719,8 +2737,8 @@ public sealed class MainActivity : AppCompatActivity
         string[] labels = speeds.Select(s => MathF.Abs(s - 1f) < 0.01f ? "1.0x (Обычная · DSP Offload)" : $"{s:0.##}x").ToArray();
 
         new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Скорость воспроизведения")
-            .SetItems(labels, (_, e) => _svc.Playback.SetPlaybackSpeed(speeds[e.Which]))
+            .SetTitle("Скорость воспроизведения")!
+            .SetItems(labels, (_, e) => _svc.Playback.SetPlaybackSpeed(speeds[e.Which]))!
             .Show();
     }
 

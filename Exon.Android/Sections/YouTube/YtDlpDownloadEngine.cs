@@ -399,7 +399,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
     {
         try
         {
-            global::Com.Yausername.Aria2c.Aria2c.Instance.Init(context);
+            global::Com.Yausername.Aria2cBinding.Aria2c.Instance.Init(context);
             return true;
         }
         catch (Exception ex)

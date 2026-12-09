@@ -116,7 +116,8 @@ public sealed class AppUpdateService
             cancellationToken.ThrowIfCancellationRequested();
 
             global::Android.Net.Uri uri = FileProvider.GetUriForFile(_context,
-                $"{_context.PackageName}.updates", new Java.IO.File(path));
+                $"{_context.PackageName}.updates", new Java.IO.File(path))
+                ?? throw new InvalidOperationException("Android FileProvider не вернул URI для APK.");
             using Intent install = new(Intent.ActionView);
             install.SetDataAndType(uri, APK_MIME_TYPE);
             install.ClipData = ClipData.NewRawUri("APK", uri);
