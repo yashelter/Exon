@@ -9,6 +9,43 @@ namespace Exon.Core.Tests;
 public sealed class ProfileAndReplayGainTests
 {
     [Fact]
+    public void DisplayBars_SeparateDensePeaksWithoutMovingThem()
+    {
+        byte[] peaks = new byte[TrackAudioProfile.WaveformBarCount];
+        Array.Fill(peaks, (byte)220);
+        for (int i = 1; i < peaks.Length; i += 2)
+        {
+            peaks[i] = 245;
+        }
+        float[] bars = new float[peaks.Length];
+        WaveformQuantizer.GetDisplayBars(peaks, bars);
+        Assert.True(bars[1] - bars[0] > 0.4f);
+        for (int i = 0; i < bars.Length; i++)
+        {
+            Assert.Equal(bars[i % 2], bars[i]);
+        }
+    }
+
+    [Fact]
+    public void DisplayBars_KeepQuietDetailsAndIsolatedHits()
+    {
+        byte[] peaks = new byte[TrackAudioProfile.WaveformBarCount];
+        float[] bars = new float[peaks.Length];
+        WaveformQuantizer.GetDisplayBars(peaks, bars);
+        Assert.All(bars, height => Assert.InRange(height, 0f, 0.1f));
+
+        Array.Fill(peaks, (byte)200);
+        peaks[0] = 8;
+        peaks[1] = 30;
+        peaks[2] = 70;
+        peaks[^1] = 255;
+        WaveformQuantizer.GetDisplayBars(peaks, bars);
+        Assert.All(bars, height => Assert.InRange(height, 0f, 1f));
+        Assert.True(bars[0] < bars[1] && bars[1] < bars[2] && bars[2] < bars[3]);
+        Assert.True(bars[^1] > bars[^2]);
+    }
+
+    [Fact]
     public void TrackAudioProfile_BinaryRoundTrip_PreservesExact432BytePayload()
     {
         var waveform = new byte[TrackAudioProfile.WaveformBarCount];

@@ -247,6 +247,57 @@ public static class ReplayGainCalculator
 
 public static class WaveformQuantizer
 {
+    private const byte SILENCE = 8;
+    private const float QUIET_PERCENTILE = 0.20f;
+    private const float MIN_RANGE = 0.15f;
+    private const float MIN_HEIGHT = 0.05f;
+    private const float QUIET_HEIGHT = 0.24f;
+
+    public static void GetDisplayBars(ReadOnlySpan<byte> peaks, Span<float> bars)
+    {
+        if (bars.Length != TrackAudioProfile.WaveformBarCount)
+        {
+            throw new ArgumentException("Expected one height per waveform bar.", nameof(bars));
+        }
+
+        Span<byte> active = stackalloc byte[TrackAudioProfile.WaveformBarCount];
+        int count = 0;
+        if (peaks.IsEmpty)
+        {
+            bars.Fill(MIN_HEIGHT);
+            return;
+        }
+        for (int i = 0; i < bars.Length; i++)
+        {
+            byte value = peaks[i * peaks.Length / bars.Length];
+            bars[i] = Math.Max(0, value - SILENCE);
+            if (value > SILENCE)
+            {
+                active[count++] = value;
+            }
+        }
+        if (count == 0)
+        {
+            bars.Fill(MIN_HEIGHT);
+            return;
+        }
+
+        active = active[..count];
+        active.Sort();
+        float peak = active[^1] - SILENCE;
+        // Bound the contrast gain so a nearly constant signal cannot amplify one-byte jitter.
+        float quiet = active[(int)((count - 1) * QUIET_PERCENTILE)] - SILENCE;
+        float knee = Math.Min(quiet, peak * (1f - MIN_RANGE / 2));
+        float logRange = MathF.Log(Math.Max(peak / knee, 1f + MIN_RANGE));
+        for (int i = 0; i < bars.Length; i++)
+        {
+            float level = bars[i];
+            bars[i] = level <= knee
+                ? MIN_HEIGHT + (QUIET_HEIGHT - MIN_HEIGHT) * (level / knee)
+                : QUIET_HEIGHT + (1f - QUIET_HEIGHT) * MathF.Log(level / knee) / logRange;
+        }
+    }
+
     /// <summary>
     /// Converts raw linear energy buckets into high-contrast perceptual waveform bars [8..255]
     /// using peak-preserving resampling, adaptive quiet-floor stretching, and a power-law dynamic curve

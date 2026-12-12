@@ -92,24 +92,17 @@ public sealed class WaveformSeekBarView : View
 
     public void SetWaveform(byte[]? peaks)
     {
-        float progress = MorphProgress();
-        bool changed = false;
-        for (int i = 0; i < VisualBarCount; i++)
-        {
-            float value = peaks is { Length: > 0 } ? peaks[i * peaks.Length / VisualBarCount] / 255f : 0.06f;
-            if (value != _normalizedBars[i])
-            {
-                changed = true;
-            }
-        }
-        if (!changed)
+        Span<float> heights = stackalloc float[VisualBarCount];
+        WaveformQuantizer.GetDisplayBars(peaks, heights);
+        if (heights.SequenceEqual(_normalizedBars))
         {
             return;
         }
+        float progress = MorphProgress();
         for (int i = 0; i < VisualBarCount; i++)
         {
             _previous[i] += (_normalizedBars[i] - _previous[i]) * progress;
-            _normalizedBars[i] = peaks is { Length: > 0 } ? peaks[i * peaks.Length / VisualBarCount] / 255f : 0.06f;
+            _normalizedBars[i] = heights[i];
         }
         _changedAt = SystemClock.UptimeMillis();
         Invalidate();
