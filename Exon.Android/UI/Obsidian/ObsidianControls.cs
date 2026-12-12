@@ -11,8 +11,15 @@ using Exon.Core.Domain;
 
 namespace Exon.Android.UI.Obsidian;
 
-public static class ObsidianColors
+public static partial class ObsidianColors
 {
+    public static Color Blend(Color from, Color to, float t)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        return Color.Rgb((int)(from.R + (to.R - from.R) * t),
+            (int)(from.G + (to.G - from.G) * t), (int)(from.B + (to.B - from.B) * t));
+    }
+
     public static readonly Color BgCanvas = Color.ParseColor("#06090E");
     public static readonly Color BgSurface = Color.ParseColor("#0E141E");
     public static readonly Color BgElevated = Color.ParseColor("#131C29");
@@ -22,7 +29,6 @@ public static class ObsidianColors
     public static readonly Color TextMuted = Color.ParseColor("#94A3B8");
     public static readonly Color TextDim = Color.ParseColor("#64748B");
     public static readonly Color AccentNavidrome = Color.ParseColor("#38BDF8");
-    public static readonly Color AccentLocal = Color.ParseColor("#A78BFA");
     public static readonly Color AccentYouTube = Color.ParseColor("#34D399");
     public static readonly Color HeartRose = Color.ParseColor("#FF4D6D");
     public static readonly Color OfflineGreenBg = Color.ParseColor("#1F34D399");
@@ -31,7 +37,6 @@ public static class ObsidianColors
     public static Color ForSection(MediaSection section) => section switch
     {
         MediaSection.Navidrome => AccentNavidrome,
-        MediaSection.LocalStorage => AccentLocal,
         MediaSection.YouTube => AccentYouTube,
         _ => AccentNavidrome
     };
@@ -516,7 +521,7 @@ public sealed class ObsidianBottomNavBar : FrameLayout
     public const int TabYouTube = 1;
     public const int TabSettings = 2;
 
-    private static readonly Color AccentSettings = Color.ParseColor("#CBD5E1");
+    private static readonly Color AccentSettings = ObsidianColors.TextSecondary;
 
     private readonly float _density;
     private readonly SpringFloat _gliderSpring;
@@ -647,6 +652,12 @@ public sealed class ObsidianBottomNavBar : FrameLayout
     {
         if (Width <= 0) return;
         float colW = Width / 3f;
+        for (int i = 0; i < _icons.Length; i++)
+        {
+            float weight = 1f - Math.Abs(i - _gliderSpring.Value);
+            _icons[i].SetColorFilter(ObsidianColors.Blend(ObsidianColors.TextDim, AccentForTab(i), weight), PorterDuff.Mode.SrcIn);
+            _labels[i].SetTextColor(ObsidianColors.Blend(ObsidianColors.TextDim, ObsidianColors.TextPrimary, weight));
+        }
         float x = (_gliderSpring.Value * colW) + ((colW - Dp(56)) * 0.5f);
         _glider.TranslationX = x;
     }
@@ -731,11 +742,20 @@ public sealed class AmbientGlowView : View
 
     public AmbientGlowView(Context context) : base(context) { }
 
+    private Color _from;
+    private Color _target;
+    private long _start;
+    private const float FADE_MS = 380f;
+
     public void SetGlowColor(Color color)
     {
-        if (_color == color) return;
-        _color = color;
-        _shader = null;
+        if (_target == color)
+        {
+            return;
+        }
+        _from = _color;
+        _target = color;
+        _start = SystemClock.UptimeMillis();
         Invalidate();
     }
 
@@ -744,6 +764,17 @@ public sealed class AmbientGlowView : View
         base.OnDraw(canvas);
         if (Width <= 0 || Height <= 0) return;
 
+        if (_color != _target && _start > 0)
+        {
+            float progress = Math.Min(1f, (SystemClock.UptimeMillis() - _start) / FADE_MS);
+            _color = ObsidianColors.Blend(_from, _target, progress);
+            _shader?.Dispose();
+            _shader = null;
+            if (progress < 1f)
+            {
+                PostInvalidateOnAnimation();
+            }
+        }
         if (_shader is null || _lastW != Width || _lastH != Height)
         {
             _lastW = Width;
@@ -922,7 +953,7 @@ public sealed class ArtworkCarouselView : FrameLayout
 
         // Center burst feedback badge (Play/Pause or Heart)
         _burstBadge = new FrameLayout(context) { Alpha = 0f, Visibility = ViewStates.Invisible };
-        _burstBadge.Background = ObsidianColors.Circle(Color.ParseColor("#C4070B11"));
+        _burstBadge.Background = ObsidianColors.Circle(ObsidianColors.Burst);
         _burstIcon = new ImageView(context);
         _burstIcon.SetScaleType(ImageView.ScaleType.FitCenter);
         _burstBadge.AddView(_burstIcon, new LayoutParams(Dp(30), Dp(30), GravityFlags.Center));
@@ -941,10 +972,37 @@ public sealed class ArtworkCarouselView : FrameLayout
         Clickable = true;
     }
 
-    public void AnimateTrackTransition(int direction)
+    private string? _previousId;
+    private string? _currentId;
+    private string? _nextId;
+
+    public void SetTracks(string? previous, string? current, string? next)
+    {
+        _prevCard.Visibility = previous is null ? ViewStates.Invisible : ViewStates.Visible;
+        _nextCard.Visibility = next is null ? ViewStates.Invisible : ViewStates.Visible;
+        if (_currentId is not null && current is not null && _currentId != current)
+        {
+            bool forward = current == _nextId;
+            if (forward || current == _previousId)
+            {
+                ImageView incoming = forward ? NextCoverImage : PrevCoverImage;
+                ImageView outgoing = forward ? PrevCoverImage : NextCoverImage;
+                outgoing.SetImageDrawable(CurrentCoverImage.Drawable);
+                outgoing.Tag = CurrentCoverImage.Tag;
+                CurrentCoverImage.SetImageDrawable(incoming.Drawable);
+                CurrentCoverImage.Tag = incoming.Tag;
+                AnimateTrackTransition(forward ? 1 : -1);
+            }
+        }
+        _previousId = previous;
+        _currentId = current;
+        _nextId = next;
+    }
+
+    private void AnimateTrackTransition(int direction)
     {
         // direction: +1 = moved to next track, -1 = moved to prev track
-        _dragSpring.SetImmediate(direction > 0 ? 0.55f : -0.55f);
+        _dragSpring.SetImmediate(Math.Clamp(_dragSpring.Value + direction, -0.75f, 0.75f));
         _dragSpring.AnimateTo(0f);
     }
 
@@ -1092,6 +1150,10 @@ public sealed class ArtworkCarouselView : FrameLayout
                 {
                     float denom = MathF.Max(Dp(200), Width * 0.78f);
                     float norm = Math.Clamp(_startDragVal + (e.RawX - _downRawX) / denom, -1.08f, 1.08f);
+                    if ((norm > 0 && _previousId is null) || (norm < 0 && _nextId is null))
+                    {
+                        norm *= 0.25f;
+                    }
                     _dragSpring.DragTo(norm);
                 }
                 else if (_axis == DragAxis.Vertical)
@@ -1111,13 +1173,11 @@ public sealed class ArtworkCarouselView : FrameLayout
                     float velThresh = 460f * _density;
                     if ((v < -0.32f || _emaVx < -velThresh) && (CanSwipeNext?.Invoke() ?? true))
                     {
-                        _dragSpring.SetImmediate(v + 1f);
                         SwipeNextRequested?.Invoke();
                         _dragSpring.AnimateTo(0f, _emaVx / MathF.Max(Dp(220), Width));
                     }
                     else if ((v > 0.32f || _emaVx > velThresh) && (CanSwipePrevious?.Invoke() ?? true))
                     {
-                        _dragSpring.SetImmediate(v - 1f);
                         SwipePreviousRequested?.Invoke();
                         _dragSpring.AnimateTo(0f, _emaVx / MathF.Max(Dp(220), Width));
                     }
@@ -1165,6 +1225,7 @@ public sealed class ArtworkCarouselView : FrameLayout
         };
         var iv = new ImageView(context);
         iv.SetScaleType(ImageView.ScaleType.CenterCrop);
+        iv.SetBackgroundResource(Resource.Drawable.ic_music_note);
         card.AddView(iv, new LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         return (card, iv);
     }

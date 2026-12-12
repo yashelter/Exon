@@ -1,3 +1,4 @@
+using Exon.Android.UI.Obsidian;
 using System;
 using System.Collections.Concurrent;
 using System.IO;
@@ -19,7 +20,6 @@ namespace Exon.Android.UI;
 /// <summary>
 /// Fast, battery-efficient cover art pipeline (RAM LRU cache + persistent disk cache):
 /// - Navidrome: downloads and caches /rest/getCoverArt
-/// - LocalStorage: extracts and caches embedded ID3/FLAC/MP4 picture via MediaMetadataRetriever
 /// - YouTube: downloads and caches video thumbnail
 /// Also supplies raw JPEG/PNG bytes for Android MediaSession system notifications and lock screen!
 /// </summary>
@@ -47,12 +47,41 @@ public sealed class CoverArtLoader
         _memoryCache = new BitmapMemoryLruCache(16 * 1024 * 1024);
     }
 
+    public long CacheBytesUsed => new DirectoryInfo(_diskCacheDir).EnumerateFiles("*.img").Sum(file => file.Length);
+
+    public void TrimMemory() => _memoryCache.EvictAll();
+
+    public void ClearCache()
+    {
+        TrimMemory();
+        foreach (string file in Directory.EnumerateFiles(_diskCacheDir, "*.img"))
+        {
+            File.Delete(file);
+        }
+    }
+
+    private sealed class Cover(Bitmap bitmap, Color accent) : Java.Lang.Object
+    {
+        public Bitmap Image { get; } = bitmap;
+        public Color Accent { get; } = accent;
+    }
+
     public void BindToImageView(
         ImageView imageView,
         TrackDescriptor? track,
         int targetSizePx,
-        Action<Color>? onDominantColorReady = null)
+        Action<Color>? onDominantColorReady = null,
+        global::Android.Views.View? fallback = null)
     {
+        void ShowFallback(bool visible)
+        {
+            if (fallback is not null)
+            {
+                fallback.Visibility = visible ? global::Android.Views.ViewStates.Visible : global::Android.Views.ViewStates.Invisible;
+            }
+        }
+
+        ShowFallback(true);
         if (track is null)
         {
             imageView.Tag = null;
@@ -62,17 +91,21 @@ public sealed class CoverArtLoader
 
         string cacheKey = GetCacheKey(track);
         string memKey = $"{cacheKey}:{ (targetSizePx > 220 ? "lg" : "sm") }";
+        bool keepImage = (string?)imageView.Tag == memKey;
         imageView.Tag = memKey;
 
-        if (_memoryCache.Get(memKey) is Bitmap cachedBmp && !cachedBmp.IsRecycled)
+        if (_memoryCache.Get(memKey) is Cover cached && !cached.Image.IsRecycled)
         {
-            imageView.SetImageBitmap(cachedBmp);
-            if (onDominantColorReady is not null)
-                onDominantColorReady(ExtractAccentColor(cachedBmp));
+            ShowFallback(false);
+            imageView.SetImageBitmap(cached.Image);
+            onDominantColorReady?.Invoke(cached.Accent);
             return;
         }
 
-        imageView.SetImageBitmap(null);
+        if (!keepImage)
+        {
+            imageView.SetImageBitmap(null);
+        }
 
         _ = Task.Run(async () =>
         {
@@ -84,15 +117,15 @@ public sealed class CoverArtLoader
             if (decoded is null)
                 return;
 
-            Color? dominant = onDominantColorReady is not null ? ExtractAccentColor(decoded) : null;
-            _memoryCache.Put(memKey, decoded);
+            Color dominant = ExtractAccentColor(decoded);
+            _memoryCache.Put(memKey, new Cover(decoded, dominant));
             _mainHandler.Post(() =>
             {
                 if ((string?)imageView.Tag == memKey && !decoded.IsRecycled)
                 {
                     imageView.SetImageBitmap(decoded);
-                    if (dominant.HasValue)
-                        onDominantColorReady?.Invoke(dominant.Value);
+                    ShowFallback(false);
+                    onDominantColorReady?.Invoke(dominant);
                 }
             });
         });
@@ -105,7 +138,7 @@ public sealed class CoverArtLoader
             int w = bmp.Width;
             int h = bmp.Height;
             if (w <= 0 || h <= 0)
-                return Color.ParseColor("#38BDF8");
+                return ObsidianColors.AccentNavidrome;
 
             long rSum = 0, gSum = 0, bSum = 0, weightSum = 0;
             const int samples = 10;
@@ -132,7 +165,7 @@ public sealed class CoverArtLoader
             }
 
             if (weightSum <= 0)
-                return Color.ParseColor("#38BDF8");
+                return ObsidianColors.AccentNavidrome;
 
             int ar = (int)(rSum / weightSum);
             int ag = (int)(gSum / weightSum);
@@ -144,7 +177,7 @@ public sealed class CoverArtLoader
         }
         catch
         {
-            return Color.ParseColor("#38BDF8");
+            return ObsidianColors.AccentNavidrome;
         }
     }
 
@@ -194,14 +227,6 @@ public sealed class CoverArtLoader
                     : $"https://i.ytimg.com/vi/{track.ExternalId}/hqdefault.jpg";
 
                 bytes = await _http.GetByteArrayAsync(url, ct).ConfigureAwait(false);
-            }
-            else if (track.Section == MediaSection.LocalStorage &&
-                     !string.IsNullOrWhiteSpace(track.LocalFilePath) &&
-                     File.Exists(track.LocalFilePath))
-            {
-                using var retriever = new MediaMetadataRetriever();
-                retriever.SetDataSource(track.LocalFilePath);
-                bytes = retriever.GetEmbeddedPicture();
             }
 
             if (bytes is { Length: > 64 })
@@ -309,8 +334,8 @@ public sealed class CoverArtLoader
 
         protected override int SizeOf(Java.Lang.Object? key, Java.Lang.Object? value)
         {
-            if (value is Bitmap bmp && !bmp.IsRecycled)
-                return Math.Max(1, bmp.AllocationByteCount);
+            if (value is Cover cover && !cover.Image.IsRecycled)
+                return Math.Max(1, cover.Image.AllocationByteCount);
             return 1;
         }
     }

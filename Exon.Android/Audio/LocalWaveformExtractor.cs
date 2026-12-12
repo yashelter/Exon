@@ -12,7 +12,7 @@ using Exon.Core.Storage;
 namespace Exon.Android.Audio;
 
 /// <summary>
-/// Crash-proof, JNI-safe hardware waveform generator for LocalStorage and YouTube files.
+/// Crash-proof, JNI-safe hardware waveform generator for downloaded files.
 /// Strictly disposes every JNI wrapper (MediaFormat, ByteBuffer) on each iteration and copies PCM bytes
 /// in a single bulk call so background threads NEVER overflow Android's 512-entry JNI local reference table.
 /// </summary>
@@ -258,10 +258,9 @@ public sealed class LocalWaveformExtractor
                         {
                             outBuf.Get(scratch, 0, toCopy);
                             int totalSamples = toCopy / bytesPerSample;
-                            int step = Math.Max(1, totalSamples / 256);
                             ReadOnlySpan<byte> span = scratch.AsSpan(0, toCopy);
 
-                            for (int s = 0; s < totalSamples; s += step)
+                            for (int s = 0; s < totalSamples; s++)
                             {
                                 float pcm = ReadNormalizedSample(span.Slice(s * bytesPerSample, bytesPerSample), pcmEncoding);
                                 float hp = pcm - (0.85f * prevPcm);

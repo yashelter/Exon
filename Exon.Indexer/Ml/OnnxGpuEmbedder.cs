@@ -17,6 +17,7 @@ namespace Exon.Indexer.Ml;
 /// </summary>
 public sealed class OnnxGpuEmbedder : IDisposable
 {
+    private readonly object? _gpuLock;
     private readonly InferenceSession? _session;
     private readonly string? _inputName;
     private readonly int[]? _inputDims;
@@ -32,7 +33,7 @@ public sealed class OnnxGpuEmbedder : IDisposable
             if (!File.Exists(onnxModelPath))
                 throw new FileNotFoundException($"ONNX model not found at '{onnxModelPath}'.", onnxModelPath);
 
-            var opts = new SessionOptions
+            using SessionOptions opts = new()
             {
                 GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                 ExecutionMode = ExecutionMode.ORT_SEQUENTIAL
@@ -44,6 +45,7 @@ public sealed class OnnxGpuEmbedder : IDisposable
                 try
                 {
                     opts.AppendExecutionProvider_DML(gpuDeviceId);
+                    _gpuLock = new object();
                     backend = $"DirectML GPU #{gpuDeviceId}";
                 }
                 catch
@@ -70,7 +72,17 @@ public sealed class OnnxGpuEmbedder : IDisposable
 
         if (_session is not null && _inputName is not null)
         {
-            ComputeOnnxPooledEmbedding(mono16kSamples, vec128);
+            if (_gpuLock is null)
+            {
+                ComputeOnnxPooledEmbedding(mono16kSamples, vec128);
+            }
+            else
+            {
+                lock (_gpuLock)
+                {
+                    ComputeOnnxPooledEmbedding(mono16kSamples, vec128);
+                }
+            }
         }
         else
         {

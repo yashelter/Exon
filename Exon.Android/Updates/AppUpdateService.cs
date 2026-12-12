@@ -31,6 +31,8 @@ public sealed class AppUpdateService
 
     public event Action? StateChanged;
 
+    public string CurrentVersion => _currentVersion;
+    public bool UpdateAvailable => _available is not null;
     public AppUpdateState State { get; private set; }
 
     public AppUpdateService(Context context, GitHubReleaseUpdater updater)
@@ -39,7 +41,7 @@ public sealed class AppUpdateService
         _updater = updater;
         _repository = Assembly.GetExecutingAssembly().GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(attribute => attribute.Key == REPOSITORY_METADATA_KEY)?.Value ?? DEFAULT_REPOSITORY;
-        using PackageInfo? installed = context.PackageManager!.GetPackageInfo(context.PackageName!, PackageInfoFlags.MetaData);
+        using PackageInfo? installed = ReadInstalledPackage(context, PackageInfoFlags.MetaData);
         _currentVersion = installed?.VersionName ?? "1.0.0";
         State = new AppUpdateState($"Установлена версия {_currentVersion}", "Проверить обновления", false);
     }
@@ -151,9 +153,11 @@ public sealed class AppUpdateService
         PackageInfoFlags flags = OperatingSystem.IsAndroidVersionAtLeast(28)
             ? PackageInfoFlags.SigningCertificates
             : PackageInfoFlags.Signatures;
-        using PackageInfo candidate = manager.GetPackageArchiveInfo(path, flags)
+        using PackageInfo candidate = (OperatingSystem.IsAndroidVersionAtLeast(33)
+            ? manager.GetPackageArchiveInfo(path, PackageManager.PackageInfoFlags.Of((long)flags)!)
+            : manager.GetPackageArchiveInfo(path, flags))
             ?? throw new InvalidDataException("Скачанный APK повреждён.");
-        using PackageInfo installed = manager.GetPackageInfo(_context.PackageName!, flags)!;
+        using PackageInfo installed = ReadInstalledPackage(_context, flags)!;
         if (candidate.PackageName != _context.PackageName
             || !GitHubReleaseUpdater.TryParseVersion(candidate.VersionName, out Version version)
             || version != releaseVersion || GetVersionCode(candidate) <= GetVersionCode(installed))
@@ -172,6 +176,11 @@ public sealed class AppUpdateService
             throw new InvalidDataException("Подпись APK отличается. Для перехода с debug-сборки установите релиз Exon заново.");
         }
     }
+
+    private static PackageInfo? ReadInstalledPackage(Context context, PackageInfoFlags flags) =>
+        OperatingSystem.IsAndroidVersionAtLeast(33)
+            ? context.PackageManager!.GetPackageInfo(context.PackageName!, PackageManager.PackageInfoFlags.Of((long)flags)!)
+            : context.PackageManager!.GetPackageInfo(context.PackageName!, flags);
 
     private static long GetVersionCode(PackageInfo package) =>
         OperatingSystem.IsAndroidVersionAtLeast(28) ? package.LongVersionCode : package.VersionCode;

@@ -299,8 +299,7 @@ public sealed class OpenSubsonicClient
 
         if (root?.Response is { Error: not null } errBody)
         {
-            throw new InvalidOperationException(
-                $"Navidrome Subsonic error {errBody.Error.Code}: {errBody.Error.Message}");
+            throw new SubsonicException(errBody.Error.Code, errBody.Error.Message);
         }
 
         return root?.Response;
@@ -372,7 +371,8 @@ public sealed class OpenSubsonicClient
             LocalVideoFilePath: null,
             CoverArtIdOrUrl: s.CoverArt,
             FileSizeBytes: s.Size,
-            UpdatedAtUnix: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            UpdatedAtUnix: DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            RelativePath: s.Path);
     }
 
     private static PlaylistSummary MapPlaylistSummary(SubsonicPlaylistDto p) => new(

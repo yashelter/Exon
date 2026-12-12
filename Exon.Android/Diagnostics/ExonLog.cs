@@ -42,7 +42,7 @@ public static class ExonLog
     private static readonly object Sync = new();
     private static readonly List<ExonLogEntry> Entries = new(128);
     private static readonly Regex LogLineRegex = new(
-        @"^\[(?<time>\d{2}:\d{2}:\d{2})\] \[(?<lvl>INF|WRN|ERR)\] \[(?<tag>[^\]]+)\] (?<msg>.*)$",
+        @"^\[(?<time>(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2})\] \[(?<lvl>INF|WRN|ERR)\] \[(?<tag>[^\]]+)\] (?<msg>.*)$",
         RegexOptions.Compiled);
 
     private static readonly Channel<LogWriteOp> WriteChannel = Channel.CreateUnbounded<LogWriteOp>(
@@ -84,10 +84,17 @@ public static class ExonLog
                                 "WRN" => ExonLogLevel.Warn,
                                 _ => ExonLogLevel.Info
                             };
-                            DateTime localTime = TimeSpan.TryParseExact(
-                                match.Groups["time"].Value, @"hh\:mm\:ss", CultureInfo.InvariantCulture, out TimeSpan tod)
-                                ? DateTime.Today.Add(tod)
-                                : DateTime.Now;
+                            string timestamp = match.Groups["time"].Value;
+                            if (!DateTime.TryParseExact(timestamp, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
+                                DateTimeStyles.None, out DateTime localTime))
+                            {
+                                DateTime lastWrite = File.GetLastWriteTime(_logFilePath);
+                                localTime = lastWrite.Date.Add(TimeSpan.Parse(timestamp, CultureInfo.InvariantCulture));
+                                if (localTime > lastWrite)
+                                {
+                                    localTime = localTime.AddDays(-1);
+                                }
+                            }
                             string tag = $"Prev:{match.Groups["tag"].Value}";
                             Entries.Add(new ExonLogEntry(localTime, lvl, tag, match.Groups["msg"].Value));
                         }
@@ -192,7 +199,7 @@ public static class ExonLog
                     ExonLogLevel.Warn => "WRN",
                     _ => "INF"
                 };
-                sb.AppendLine($"[{e.LocalTime:HH:mm:ss}] [{lvl}] [{e.Tag}] {e.Message}");
+                sb.AppendLine($"[{e.LocalTime:yyyy-MM-dd HH:mm:ss}] [{lvl}] [{e.Tag}] {e.Message}");
             }
 
             if (!string.IsNullOrWhiteSpace(e.ExceptionDetails))
@@ -240,8 +247,8 @@ public static class ExonLog
             };
             string nl = global::System.Environment.NewLine;
             string line = details is null
-                ? $"[{entry.LocalTime:HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}"
-                : $"[{entry.LocalTime:HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}{details}{nl}";
+                ? $"[{entry.LocalTime:yyyy-MM-dd HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}"
+                : $"[{entry.LocalTime:yyyy-MM-dd HH:mm:ss}] [{lvl}] [{tag}] {message}{nl}{details}{nl}";
             EnsureWriterStarted();
             WriteChannel.Writer.TryWrite(new AppendOp(line));
         }

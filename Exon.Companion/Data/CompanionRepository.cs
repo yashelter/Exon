@@ -18,7 +18,8 @@ public sealed class CompanionRepository
         {
             DataSource = dbFilePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
+            Cache = SqliteCacheMode.Default,
+            ForeignKeys = true
         }.ToString();
 
         InitializeSchema();
@@ -26,8 +27,11 @@ public sealed class CompanionRepository
 
     private SqliteConnection OpenConnection()
     {
-        var conn = new SqliteConnection(_connectionString);
+        SqliteConnection conn = new(_connectionString);
         conn.Open();
+        using SqliteCommand command = conn.CreateCommand();
+        command.CommandText = "PRAGMA busy_timeout = 5000;";
+        command.ExecuteNonQuery();
         return conn;
     }
 

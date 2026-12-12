@@ -14,7 +14,10 @@ namespace Exon.Android.Sections.YouTube;
 
 public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
 {
-    private const int AUDIO_PROGRESS_PERCENT = 20;
+    private const int STAT_BLOCK_BYTES = 512;
+    private bool _initialized;
+    private bool _ariaInitialized;
+    private bool _ffmpegInitialized;
     private const string RELEASE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
     private const string UPDATE_CHECK_KEY = "yt_dlp_release_checked_unix";
     private const string PROBE_EXTRACTOR_ARGS = "youtube:skip=hls,translated_subs";
@@ -35,14 +38,13 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             YoutubeDL engine = YoutubeDL.Instance;
             progress?.Report(new YouTubeDownloadProgress("Инициализация yt-dlp…", null));
             Stopwatch initWatch = Stopwatch.StartNew();
-            await Task.Run(() => engine.Init(context), cancellationToken).ConfigureAwait(false);
-            RecoverInterruptedUpdate();
+            await InitializeAsync(engine, cancellationToken).ConfigureAwait(false);
             ExonLog.Info("YouTube", $"[yt-dlp] Runtime initialized for {videoId} in {initWatch.Elapsed.TotalSeconds:0.1}s.");
 
             string cacheDir = EnsureCacheDir();
             string cookieCacheDir = context.CacheDir?.AbsolutePath ?? staging;
             using ExportedCookieFile cookies = YouTubeWebViewCookies.ExportNetscapeFile(cookieCacheDir);
-            ExonLog.Info("YouTube", $"[yt-dlp] Cookies встроенного браузера: {cookies.CookieCount} шт. (авторизация: {(cookies.HasAuthCookies ? "да" : "нет")}).");
+            ExonLog.Info("YouTube", $"[yt-dlp] Browser cookies: {cookies.CookieCount}, authenticated: {cookies.HasAuthCookies}.");
 
             string stage = "probe";
             progress?.Report(new YouTubeDownloadProgress("Поиск форматов через yt-dlp…", null));
@@ -57,34 +59,52 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
                 using (document)
                 {
                     JsonElement root = document.RootElement;
-                    bool split = video is { HasAudio: false };
+                    string title = ReadString(root, "title") ?? videoId;
+                    progress?.Report(new YouTubeDownloadProgress("Выбор дорожек…", null, title));
                     string videoSummary = video is null
-                        ? "нет"
+                        ? "none"
                         : $"{video.Id} ({video.Height}p {video.VideoCodec}, {FormatSizeMb(video)})";
                     ExonLog.Info("YouTube",
-                        $"[yt-dlp] Этап «probe» завершён для {videoId} за {probeWatch.Elapsed.TotalSeconds:0.1} с: форматов={totalCandidates}, аудио={audio.Id} ({audio.AudioCodec}, {FormatSizeMb(audio)}), видео={videoSummary}.");
+                        $"[yt-dlp] Probed {videoId} in {probeWatch.Elapsed.TotalSeconds:0.1}s: formats={totalCandidates}, audio={audio.Id} ({audio.AudioCodec}, {FormatSizeMb(audio)}), video={videoSummary}.");
 
                     File.WriteAllText(infoJsonPath, metadata, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
                     try
                     {
-                        bool aria2cReady = await Task.Run(TryInitAria2c, cancellationToken).ConfigureAwait(false);
-                        stage = video is { HasAudio: true } ? "muxed" : "audio";
-                        string audioPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, audio, staging, stage,
-                            cookies.Path, cacheDir, cookies.HasAuthCookies, aria2cReady && audio.IsDirectHttp,
-                            0, split ? AUDIO_PROGRESS_PERCENT : 100, progress, cancellationToken).ConfigureAwait(false);
-                        string? videoPath = video is null ? null : audioPath;
-                        if (split)
+                        _ariaInitialized = _ariaInitialized || await Task.Run(TryInitAria2c, cancellationToken).ConfigureAwait(false);
+                        if (!_ffmpegInitialized && (!audio.IsDirectHttp || video is { IsDirectHttp: false }))
                         {
-                            stage = "video";
-                            videoPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, video!, staging, "video",
-                                cookies.Path, cacheDir, cookies.HasAuthCookies, aria2cReady && video!.IsDirectHttp,
-                                AUDIO_PROGRESS_PERCENT, 100, progress, cancellationToken).ConfigureAwait(false);
+                            await Task.Run(() => global::Com.Yausername.Ffmpeg.FFmpeg.Instance.Init(context), cancellationToken).ConfigureAwait(false);
+                            _ffmpegInitialized = true;
+                        }
+                        string audioPath;
+                        string? videoPath;
+                        if (video is { HasAudio: false })
+                        {
+                            stage = "audio + video";
+                            // Each process writes back its cookie jar when it exits.
+                            using ExportedCookieFile videoCookies = YouTubeWebViewCookies.ExportNetscapeFile(cookieCacheDir);
+                            (audioPath, videoPath) = await SplitDownload.RunAsync(
+                                (sink, token) => DownloadFormatAsync(engine, videoId, infoJsonPath, audio, staging, "audio",
+                                    cookies.Path, cacheDir, cookies.HasAuthCookies, _ariaInitialized && audio.IsDirectHttp,
+                                    0, 100, sink, token),
+                                (sink, token) => DownloadFormatAsync(engine, videoId, infoJsonPath, video, staging, "video",
+                                    videoCookies.Path, cacheDir, videoCookies.HasAuthCookies, _ariaInitialized && video.IsDirectHttp,
+                                    0, 100, sink, token),
+                                progress, cancellationToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            stage = video is null ? "audio" : "muxed";
+                            audioPath = await DownloadFormatAsync(engine, videoId, infoJsonPath, audio, staging, stage,
+                                cookies.Path, cacheDir, cookies.HasAuthCookies, _ariaInitialized && audio.IsDirectHttp,
+                                0, 100, progress, cancellationToken).ConfigureAwait(false);
+                            videoPath = video is null ? null : audioPath;
                         }
 
                         return new DownloadedMedia(
-                            ReadString(root, "title") ?? videoId, ReadString(root, "uploader") ?? "YouTube",
+                            title, ReadString(root, "uploader") ?? "YouTube",
                             (long)(ReadNumber(root, "duration") * 1000), audioPath, videoPath,
-                            audio.AudioCodec, audio.Bitrate > 0 ? (int)audio.Bitrate : null);
+                            audio.AudioCodec, audio.Bitrate > 0 ? (int)audio.Bitrate : null, video?.Height);
                     }
                     finally
                     {
@@ -94,7 +114,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                ExonLog.Error("YouTube", $"[yt-dlp] Сбой на этапе «{stage}» для {videoId}: {ex.Message}", ex);
+                ExonLog.Error("YouTube", $"[yt-dlp] {stage} failed for {videoId}: {ex.Message}", ex);
                 throw;
             }
         }
@@ -104,14 +124,23 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         }
     }
 
+    private async Task InitializeAsync(YoutubeDL engine, CancellationToken cancellationToken)
+    {
+        if (!_initialized)
+        {
+            await Task.Run(() => engine.Init(context), cancellationToken).ConfigureAwait(false);
+            RecoverInterruptedUpdate();
+            _initialized = true;
+        }
+    }
+
     internal async Task<string> UpdateAsync(CancellationToken cancellationToken)
     {
         await _runtime.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             YoutubeDL engine = YoutubeDL.Instance;
-            await Task.Run(() => engine.Init(context), cancellationToken).ConfigureAwait(false);
-            RecoverInterruptedUpdate();
+            await InitializeAsync(engine, cancellationToken).ConfigureAwait(false);
             (string version, _) = await InstallReleaseAsync(engine, TimeSpan.FromSeconds(90), cancellationToken).ConfigureAwait(false);
             return version;
         }
@@ -145,7 +174,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             && ex is YouTubeDownloadException or YoutubeDLException)
         {
             ExonLog.Warn("YouTube",
-                $"[yt-dlp] Прямые http/https форматы для {videoId} недоступны ({ex.Message}); повтор probe с HLS/DASH fallback.", ex);
+                $"[yt-dlp] Direct HTTP formats unavailable for {videoId} ({ex.Message}), retrying with HLS/DASH.", ex);
             progress?.Report(new YouTubeDownloadProgress("Поиск резервных потоков (HLS/DASH)…", null));
             string metadata = await ProbeAsync(engine, videoId, cookies, cacheDir, PROBE_FALLBACK_EXTRACTOR_ARGS,
                 allowAutoUpdate: false, progress, cancellationToken).ConfigureAwait(false);
@@ -273,7 +302,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested
             && ex is HttpRequestException or IOException or TimeoutException or YouTubeDownloadException or Java.Lang.Exception)
         {
-            ExonLog.Warn("YouTube", "[yt-dlp] Этап «update» пропущен: не удалось проверить обновление, используется встроенный бинарник.", ex);
+            ExonLog.Warn("YouTube", "[yt-dlp] Could not check for updates, using the installed binary.", ex);
             return false;
         }
     }
@@ -400,11 +429,11 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         try
         {
             global::Com.Yausername.Aria2cBinding.Aria2c.Instance.Init(context);
-            return true;
+            return File.Exists(AriaBinary) && File.Exists(AriaCertificate);
         }
         catch (Exception ex)
         {
-            ExonLog.Warn("YouTube", $"[yt-dlp] Не удалось инициализировать aria2c, используется встроенный загрузчик: {ex.Message}", ex);
+            ExonLog.Warn("YouTube", $"[yt-dlp] Could not initialize aria2c, using native downloader: {ex.Message}", ex);
             return false;
         }
     }
@@ -417,24 +446,17 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         return cacheDir;
     }
 
+    private string? AriaBinary => context.ApplicationInfo?.NativeLibraryDir is string dir
+        ? Path.Combine(dir, "libaria2c.so") : null;
+
+    private string AriaCertificate => Path.Combine(context.NoBackupFilesDir!.AbsolutePath, YoutubeDL.BaseName,
+        "packages", "python", "usr", "etc", "tls", "cert.pem");
+
     private void ConfigureAria2c(YoutubeDLRequest request)
     {
-        string? nativeLibDir = context.ApplicationInfo?.NativeLibraryDir;
-        string? aria2cBin = string.IsNullOrEmpty(nativeLibDir) ? null : Path.Combine(nativeLibDir, "libaria2c.so");
-        string certFile = Path.Combine(context.NoBackupFilesDir!.AbsolutePath, YoutubeDL.BaseName,
-            "packages", "python", "usr", "etc", "tls", "cert.pem");
-
-        if (!string.IsNullOrEmpty(aria2cBin) && File.Exists(aria2cBin) && File.Exists(certFile))
-        {
-            // Use full executable path so youtubedl-android does not append a second aria2c --external-downloader-args that overwrites our args.
-            request.AddOption("--downloader", aria2cBin);
-            request.AddOption("--downloader-args",
-                $"aria2c:--summary-interval=1 --ca-certificate='{certFile}' -x 8 -s 8 -k 1M --file-allocation=none --max-tries=3 --retry-wait=1");
-        }
-        else
-        {
-            request.AddOption("--downloader", "libaria2c.so");
-        }
+        request.AddOption("--downloader", AriaBinary!);
+        request.AddOption("--downloader-args",
+            $"aria2c:--summary-interval=1 --ca-certificate='{AriaCertificate}' -x 8 -s 8 -k 1M --file-allocation=none --max-tries=3 --retry-wait=1");
     }
 
     private static YoutubeDLRequest CreateRequest(
@@ -454,7 +476,6 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         request.AddOption("--retries", "2");
         request.AddOption("--fragment-retries", "2");
         request.AddOption("--no-mtime");
-        request.AddOption("--fixup", "never");
         if (!string.IsNullOrEmpty(cacheDir))
         {
             request.AddOption("--cache-dir", cacheDir);
@@ -480,7 +501,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         progress?.Report(new YouTubeDownloadProgress(progressLabel, startPercent));
         if (IsUsableFile(path, format))
         {
-            ExonLog.Info("YouTube", $"[yt-dlp] Этап «{role}» ({format.Id}): использован готовый локальный файл ({FormatSizeMb(format)}).");
+            ExonLog.Info("YouTube", $"[yt-dlp] {role} ({format.Id}): reused completed local file ({FormatSizeMb(format)}).");
             return path;
         }
 
@@ -489,7 +510,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
 
         Stopwatch stageWatch = Stopwatch.StartNew();
         string modeLabel = aria2cReady ? "load-info-json + aria2c" : "load-info-json";
-        ExonLog.Info("YouTube", $"[yt-dlp] Этап «{role}» старт для {videoId} ({modeLabel}): формат {format.Id} ({FormatSizeMb(format)}).");
+        ExonLog.Info("YouTube", $"[yt-dlp] Starting {role} for {videoId} ({modeLabel}): format {format.Id} ({FormatSizeMb(format)}).");
         try
         {
             await RunSingleFormatDownloadAsync(engine, videoId, infoJsonPath, format, path, partPath,
@@ -499,7 +520,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         catch (Exception fastPathEx) when (CanFallbackFromFastPath(fastPathEx, cancellationToken))
         {
             ExonLog.Warn("YouTube",
-                $"[yt-dlp] Этап «{role}» ({modeLabel}) не удался, повтор через встроенный загрузчик по прямой ссылке: {fastPathEx.Message}",
+                $"[yt-dlp] {role} ({modeLabel}) failed, retrying via native downloader: {fastPathEx.Message}",
                 fastPathEx);
             TryDeleteFile(path);
             if (aria2cReady || File.Exists(aria2ControlPath))
@@ -524,7 +545,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         stageWatch.Stop();
         TryDeleteFile(aria2ControlPath);
         ExonLog.Info("YouTube",
-            $"[yt-dlp] Этап «{role}» завершён для {videoId} за {stageWatch.Elapsed.TotalSeconds:0.1} с: {FormatBytesMb(GetFileLength(path))}.");
+            $"[yt-dlp] Completed {role} for {videoId} in {stageWatch.Elapsed.TotalSeconds:0.1}s: {FormatBytesMb(GetFileLength(path))}.");
         return path;
     }
 
@@ -537,9 +558,21 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
         using YoutubeDLRequest request = CreateRequest(videoId, infoJsonPath, cookiesFilePath, cacheDir);
         request.AddOption("--format", format.Id);
         request.AddOption("--output", path.Replace("%", "%%"));
-        request.AddOption("--continue");
-        request.AddOption("--http-chunk-size", "10M");
-        request.AddOption("--concurrent-fragments", "4");
+        if (format.IsDirectHttp && format.ExactSize is > 0)
+        {
+            request.AddOption("--continue");
+            request.AddOption("--http-chunk-size", "10M");
+        }
+        else
+        {
+            request.AddOption("--no-continue");
+            request.AddOption("--concurrent-fragments", "4");
+            request.AddOption("--abort-on-unavailable-fragments");
+            if (!format.IsDirectHttp)
+            {
+                request.AddOption("--fixup", "force");
+            }
+        }
         if (useAria2c)
         {
             ConfigureAria2c(request);
@@ -553,7 +586,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
     private static void PreparePartialFile(string partPath, string aria2ControlPath, YtDlpFormat format, bool useAria2c)
     {
         bool hasAria2Control = File.Exists(aria2ControlPath);
-        if (!useAria2c && hasAria2Control)
+        if (!format.IsDirectHttp || format.ExactSize is null || (!useAria2c && hasAria2Control))
         {
             TryDeleteFile(partPath);
             TryDeleteFile(aria2ControlPath);
@@ -601,10 +634,10 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
     private static string FormatSizeMb(YtDlpFormat format) =>
         format.ExactSize is long exact ? FormatBytesMb(exact)
         : format.ApproximateSize is long approx ? $"~{FormatBytesMb(approx)}"
-        : "размер неизвестен";
+        : "unknown size";
 
     private static string FormatBytesMb(long bytes) =>
-        string.Format(CultureInfo.InvariantCulture, "{0:0.0} МБ", bytes / (1024d * 1024d));
+        string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB", bytes / (1024d * 1024d));
 
     private static async Task<string> ExecuteAsync(
         YoutubeDL engine, YoutubeDLRequest request, string? partPath, long? expectedSize,
@@ -659,10 +692,11 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
                     // Safety net in case cancellation fired before processId was registered natively.
                 }
             }
-            else if (!useAria2c && Volatile.Read(ref callbackReported) == 0
+            else if ((useAria2c || Volatile.Read(ref callbackReported) == 0)
                 && partPath is not null && expectedSize > 0 && progress is not null)
             {
-                double ratio = Math.Min(1d, (double)GetFileLength(partPath) / expectedSize.Value);
+                long bytes = useAria2c ? GetAllocatedBytes(partPath) : GetFileLength(partPath);
+                double ratio = Math.Min(1d, (double)bytes / expectedSize.Value);
                 int percent = Math.Min(99, startPercent + (int)((endPercent - startPercent) * ratio));
                 if (percent != lastPercent)
                 {
@@ -722,6 +756,19 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
             message.Contains("No space left on device", StringComparison.OrdinalIgnoreCase)
             || message.Contains("Errno 28", StringComparison.OrdinalIgnoreCase));
 
+    private static long GetAllocatedBytes(string path)
+    {
+        try
+        {
+            // Multi-connection aria2c creates sparse files with their final logical length.
+            return global::Android.Systems.Os.Stat(path)!.StBlocks * STAT_BLOCK_BYTES;
+        }
+        catch (global::Android.Systems.ErrnoException)
+        {
+            return GetFileLength(path);
+        }
+    }
+
     private static long GetFileLength(string path)
     {
         try
@@ -737,7 +784,7 @@ public sealed class YtDlpDownloadEngine(Context context, HttpClient http)
     private static bool IsUsableFile(string path, YtDlpFormat format)
     {
         long length = GetFileLength(path);
-        if (length == 0 || format.ExactSize is long expected && expected != length)
+        if (length == 0 || format.IsDirectHttp && format.ExactSize is long expected && expected != length)
         {
             return false;
         }

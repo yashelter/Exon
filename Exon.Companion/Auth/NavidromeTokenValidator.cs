@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Concurrent;
+using Microsoft.Extensions.Caching.Memory;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,10 +22,12 @@ public sealed class NavidromeTokenValidator
     private readonly string _navidromeBaseUrl;
     private readonly string? _adminApiKey;
     private readonly bool _acceptAllForTesting;
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _validCache = new(StringComparer.Ordinal);
+    private static readonly TimeSpan CACHE_LIFETIME = TimeSpan.FromMinutes(15);
+    private readonly IMemoryCache _validCache;
 
-    public NavidromeTokenValidator(HttpClient httpClient, IConfiguration config)
+    public NavidromeTokenValidator(HttpClient httpClient, IConfiguration config, IMemoryCache validCache)
     {
+        _validCache = validCache;
         _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _navidromeBaseUrl = (config["NAVIDROME_INTERNAL_URL"] ?? "http://localhost:4533").TrimEnd('/');
         _adminApiKey = config["EXON_ADMIN_KEY"];
@@ -47,11 +49,12 @@ public sealed class NavidromeTokenValidator
         if (_acceptAllForTesting)
             return user;
 
-        string cacheKey = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{user}:{token}:{salt}")));
-        var now = DateTimeOffset.UtcNow;
-
-        if (_validCache.TryGetValue(cacheKey, out var expiresAt) && expiresAt > now)
+        string cacheKey = Convert.ToHexStringLower(SHA256.HashData(
+            Encoding.UTF8.GetBytes($"{user.Length}:{user}{token.Length}:{token}{salt}")));
+        if (_validCache.TryGetValue(cacheKey, out _))
+        {
             return user;
+        }
 
         string pingUrl = $"{_navidromeBaseUrl}/rest/ping.view?u={Uri.EscapeDataString(user)}&t={Uri.EscapeDataString(token)}&s={Uri.EscapeDataString(salt)}&v={OpenSubsonicClient.ApiVersion}&c=ExonCompanion&f=json";
         try
@@ -66,14 +69,16 @@ public sealed class NavidromeTokenValidator
 
             if (string.Equals(root?.Response?.Status, "ok", StringComparison.OrdinalIgnoreCase))
             {
-                if (_validCache.Count > 1024)
-                    _validCache.Clear();
-
-                _validCache[cacheKey] = now.AddMinutes(15);
+                _validCache.Set(cacheKey, true, new MemoryCacheEntryOptions
+                {
+                    Size = 1,
+                    AbsoluteExpirationRelativeToNow = CACHE_LIFETIME
+                });
                 return user;
             }
         }
-        catch
+        catch (Exception ex) when (ex is HttpRequestException or JsonException ||
+            ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             return null;
         }

@@ -29,6 +29,8 @@ public sealed class CompanionIntegrationTests : IAsyncLifetime
             new Dictionary<string, string?>
             {
                 ["EXON_DB_PATH"] = _tempDbPath,
+                ["EXON_DELETE_ALLOWED_USERS"] = "admin, user2",
+                ["EXON_MUSIC_DIR"] = string.Empty,
                 ["NAVIDROME_AUTH_MODE"] = "AcceptAllForTesting",
                 ["EXON_ADMIN_KEY"] = "secret-gpu-indexer-key"
             });
@@ -109,6 +111,34 @@ public sealed class CompanionIntegrationTests : IAsyncLifetime
         Assert.Equal(2, affinities.Count);
         Assert.Contains(affinities, a => a.TrackId == "nav:sub-101" && a.CompletedPlays == 2 && a.EarlySkips == 0);
         Assert.Contains(affinities, a => a.TrackId == "nav:sub-102" && a.CompletedPlays == 0 && a.EarlySkips == 1);
+    }
+
+    [Fact]
+    public async Task TrackDeleteRequiresAllowlistedNavidromeUserAsync()
+    {
+        using HttpClient http = new();
+        CompanionApiClient client = new(http);
+        client.Configure(new SubsonicCredentials(_baseUrl, "guest", "pass"), _baseUrl);
+        HttpRequestException denied = await Assert.ThrowsAsync<HttpRequestException>(() => client.DeleteTrackAsync("test"));
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        client.Configure(new SubsonicCredentials(_baseUrl, "user2", "pass"), _baseUrl);
+        TrackDeleteResultDto permitted = await client.DeleteTrackAsync("test");
+        Assert.False(permitted.DeletedFileOnServer);
+    }
+
+    [Fact]
+    public async Task SyncRejectsOversizePayloadAndExcessRequestsAsync()
+    {
+        using HttpClient http = new() { BaseAddress = new Uri(_baseUrl) };
+        using ByteArrayContent content = new(new byte[300_000]);
+        using HttpResponseMessage large = await http.PostAsync("/api/v1/telemetry/batch", content);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, large.StatusCode);
+        for (int index = 0; index < 60; index++)
+        {
+            using HttpResponseMessage ignored = await http.GetAsync("/api/v1/profiles/delta");
+        }
+        using HttpResponseMessage limit = await http.GetAsync("/api/v1/profiles/delta");
+        Assert.Equal(HttpStatusCode.TooManyRequests, limit.StatusCode);
     }
 
     public async Task DisposeAsync()

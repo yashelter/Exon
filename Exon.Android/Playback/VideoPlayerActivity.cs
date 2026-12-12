@@ -8,7 +8,6 @@ using Android.Graphics;
 using Android.Graphics.Drawables;
 using Android.Media;
 using Android.OS;
-using Android.Provider;
 using Android.Text;
 using Android.Util;
 using Android.Views;
@@ -33,7 +32,7 @@ namespace Exon.Android.Playback;
     SupportsPictureInPicture = true,
     ConfigurationChanges = ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize |
         ConfigChanges.ScreenLayout | ConfigChanges.Orientation)]
-public sealed class VideoPlayerActivity : Activity, IPlayerListener
+public sealed class VideoPlayerActivity : AndroidX.Activity.ComponentActivity, IPlayerListener
 {
     private const float MaxPipAspectRatio = 2.39f;
     private const int PipAspectPrecision = 100;
@@ -41,7 +40,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
     private const long LockOverlayHideDelayMs = 2400L;
     private const long SeekHudResetDelayMs = 800L;
     private const long MeterHudHideDelayMs = 600L;
-    private const long TimeTickIntervalMs = 250L;
+    private const long TimeTickIntervalMs = 500L;
     private const int PlayerStateBuffering = 2; // androidx.media3.common.Player.STATE_BUFFERING
 
     private static readonly float[] SpeedOptions = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f };
@@ -108,6 +107,12 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
     private string? _loadedWaveformTrackId;
     private bool _hasShownVideoTrack;
     private bool _isStarted;
+    private const int ENDED = 4;
+    private const int SKIP_MS = 10_000;
+    private bool _scrubbing;
+    private bool Playing => _playback.Player.PlayWhenReady && _playback.Player.PlaybackState != ENDED;
+    private TextView _clock = null!;
+    private int _lastMinute = -1;
     private bool _controlsVisible = true;
     private bool _isLocked;
     private bool _speedMenuVisible;
@@ -127,10 +132,11 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
     {
         base.OnCreate(savedInstanceState);
         _playback = ExonApp.Services.Playback;
+        OnBackPressedDispatcher.AddCallback(this, new VideoBackCallback(this));
 
         _autoHideAction = () =>
         {
-            if (_controlsVisible && _playback.Player.PlayWhenReady && !IsInPictureInPictureMode && !_isLocked)
+            if (_controlsVisible && Playing && !IsInPictureInPictureMode && !_isLocked)
                 SetControlsVisible(false, animate: true);
         };
         _hideLockOverlayAction = () => AnimateViewVisibility(_lockOverlay, false);
@@ -167,12 +173,13 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
         BuildControlsLayer(root);
+        _gestureOverlay.BottomInset = () => _controlsVisible ? _bottomPanel.Height : 0;
         BuildLockOverlay(root);
         BuildHudLayer(root);
 
         SetContentView(root);
         ViewCompat.SetOnApplyWindowInsetsListener(root, new CinemaInsetsListener(
-            this, _topBar, _bottomPanel, _centerCluster, _lockOverlay));
+            this, _topBar, _bottomPanel, _centerCluster, _lockOverlay, _hudLayer));
         UpdatePresentation(IsInPictureInPictureMode);
     }
 
@@ -213,7 +220,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             stroke: glassStroke,
             strokeWidthPx: strokePx,
             iconTint: ObsidianColors.TextPrimary,
-            contentDescription: "Назад");
+            contentDescription: GetString(Resource.String.back));
         backHost.Click += (_, _) => Finish();
         _topBar.AddView(backHost);
 
@@ -242,7 +249,12 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         _subtitle.SetSingleLine(true);
         _subtitle.SetTextColor(ObsidianColors.TextMuted);
         titleStack.AddView(_subtitle);
+        _clock = new TextView(this) { TextSize = 11f };
+        _clock.SetTextColor(ObsidianColors.TextMuted);
+        titleStack.AddView(_clock);
         _topBar.AddView(titleStack, titleLp);
+        titleStack.ContentDescription = GetString(Resource.String.audio_tracks);
+        titleStack.Click += (_, _) => ShowTracks();
 
         LinearLayout rightActions = new(this) { Orientation = Orientation.Horizontal };
         rightActions.SetGravity(GravityFlags.CenterVertical);
@@ -251,7 +263,8 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             Resource.Drawable.ic_headphones,
             "Звук",
             out _,
-            contentDescription: "Только звук");
+            contentDescription: GetString(Resource.String.audio_only));
+        audioChip.SetMinimumHeight(Dp(48));
         audioChip.Click += (_, _) => Finish();
         rightActions.AddView(audioChip, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent)
@@ -318,7 +331,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             stroke: subtleStroke,
             strokeWidthPx: strokePx,
             iconTint: ObsidianColors.TextPrimary,
-            contentDescription: "Предыдущий трек");
+            contentDescription: GetString(Resource.String.previous_track));
         prevHost.Click += (_, _) =>
         {
             if (!_playback.CanSkipPrevious())
@@ -406,7 +419,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             stroke: subtleStroke,
             strokeWidthPx: strokePx,
             iconTint: ObsidianColors.TextPrimary,
-            contentDescription: "Следующий трек");
+            contentDescription: GetString(Resource.String.next_track));
         nextHost.Click += (_, _) =>
         {
             if (!_playback.CanSkipNext())
@@ -513,6 +526,8 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         };
         _waveform.ScrubFractionChanged += (previewMs, fraction, isScrubbing) =>
         {
+            _scrubbing = isScrubbing;
+            _elapsedText.Text = FormatDuration(previewMs);
             if (!isScrubbing)
             {
                 scrubContainer.Visibility = ViewStates.Gone;
@@ -523,7 +538,14 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             _uiHandler.RemoveCallbacks(_autoHideAction!);
             long durationMs = Math.Max(1L, _playback.GetLiveProgress().DurationMs);
             _scrubBubble.Text = $"{FormatDuration(previewMs)} / {FormatDuration(durationMs)}";
-            scrubContainer.Visibility = ViewStates.Visible;
+            if (scrubContainer.Visibility != ViewStates.Visible)
+            {
+                scrubContainer.Visibility = ViewStates.Visible;
+                _scrubBubble.ScaleX = _scrubBubble.ScaleY = 0.8f;
+                _scrubBubble.Alpha = 0;
+                _scrubBubble.Animate()?.ScaleX(1).ScaleY(1).Alpha(1).SetDuration(120)
+                    .SetInterpolator(new global::Android.Views.Animations.OvershootInterpolator()).Start();
+            }
             int trackWidth = Math.Max(1, _waveform.Width);
             _scrubBubble.Measure(
                 View.MeasureSpec.MakeMeasureSpec(trackWidth, MeasureSpecMode.AtMost),
@@ -579,6 +601,9 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             TextSize = 12f,
             Clickable = true
         };
+        _speedChip.SetMinimumHeight(Dp(48));
+        _speedChip.SetMinimumWidth(Dp(48));
+        _speedChip.Gravity = GravityFlags.Center;
         _speedChip.SetTypeface(Typeface.DefaultBold, TypefaceStyle.Bold);
         _speedChip.SetPadding(Dp(10), Dp(6), Dp(10), Dp(6));
         _speedChip.Click += (_, _) =>
@@ -599,6 +624,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             AspectModes[0].Label,
             out _aspectChipLabel,
             contentDescription: "Масштаб видео");
+        aspectChip.SetMinimumHeight(Dp(48));
         aspectChip.Click += (_, _) =>
         {
             CycleAspectMode();
@@ -619,8 +645,8 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             stroke: ObsidianColors.BorderSubtle,
             strokeWidthPx: Dp(1),
             iconTint: ObsidianColors.TextPrimary,
-            contentDescription: "Повернуть экран",
-            minTouchDp: 44);
+            contentDescription: GetString(Resource.String.screen_rotate),
+            minTouchDp: 48);
         rotateHost.Click += (_, _) =>
         {
             ToggleOrientation();
@@ -650,7 +676,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
 
         LinearLayout unlockPill = CreateFrostedChip(
             Resource.Drawable.ic_unlock,
-            "Разблокировать",
+            GetString(Resource.String.unlock),
             out _,
             contentDescription: "Разблокировать экран",
             horizontalPadDp: 16,
@@ -749,7 +775,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         _meterTrack.Background = ObsidianColors.RoundedRect(Color.Argb(75, 255, 255, 255), Dp(3));
         _meterFill = new View(this);
         _meterFill.Background = ObsidianColors.RoundedRect(ObsidianColors.AccentYouTube, Dp(3));
-        _meterTrack.AddView(_meterFill, new FrameLayout.LayoutParams(Dp(60), ViewGroup.LayoutParams.MatchParent));
+        _meterTrack.AddView(_meterFill, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         _meterHud.AddView(_meterTrack, new LinearLayout.LayoutParams(Dp(126), Dp(5)));
 
         _hudLayer.AddView(_meterHud, new FrameLayout.LayoutParams(
@@ -772,7 +798,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent,
             GravityFlags.Top | GravityFlags.CenterHorizontal)
         {
-            TopMargin = Dp(44)
+            TopMargin = Dp(92)
         });
 
         root.AddView(_hudLayer, new FrameLayout.LayoutParams(
@@ -894,7 +920,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
                 _preBoostSpeed = _playback.PlaybackSpeed;
                 float boostTarget = _preBoostSpeed >= 1.99f ? 2.5f : 2.0f;
                 _isBoostActive = true;
-                _playback.SetPlaybackSpeed(boostTarget);
+                _playback.SetTemporarySpeedBoost(boostTarget);
                 _speedBoostLabel.Text = $"{boostTarget.ToString("0.##", CultureInfo.InvariantCulture)}x ускорение";
                 AnimateViewVisibility(_speedBoostBadge, true);
             }
@@ -970,6 +996,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         base.OnUserLeaveHint();
         if (!OperatingSystem.IsAndroidVersionAtLeast(31)
             && !IsInPictureInPictureMode
+            && _playback.Player.IsPlaying
             && IsPipSupported()
             && _playback.CurrentTrack is { Section: MediaSection.YouTube, HasLocalVideo: true })
         {
@@ -1033,6 +1060,10 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
 
             if (UpdateCurrentTrack())
             {
+                if (_playback.Player.PlaybackState == ENDED && !_isLocked && !IsInPictureInPictureMode && !_controlsVisible)
+                {
+                    SetControlsVisible(true, true);
+                }
                 RefreshPlaybackControls();
                 RefreshSpeedUi();
                 RefreshTimeLabels();
@@ -1060,7 +1091,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         _hasShownVideoTrack = true;
         _title.Text = track.Title;
         UpdateSubtitleForTrack(track, _playback.Player.VideoSize);
-        _video.KeepScreenOn = _playback.Player.PlayWhenReady;
+        _video.KeepScreenOn = Playing;
         LoadWaveformForTrack(track);
         return true;
     }
@@ -1102,6 +1133,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         if (string.Equals(_loadedWaveformTrackId, track.Id, StringComparison.Ordinal))
             return;
 
+        EndSpeedBoost();
         _loadedWaveformTrackId = track.Id;
         _waveform.SetWaveform(null);
 
@@ -1151,12 +1183,12 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         _nextBtnHost.Enabled = canNext;
         _nextBtnHost.Alpha = canNext ? 1f : 0.34f;
 
-        _video.KeepScreenOn = _playback.Player.PlayWhenReady;
+        _video.KeepScreenOn = Playing;
     }
 
     private void UpdatePlayPauseState()
     {
-        bool isPlaying = _playback.Player.PlayWhenReady;
+        bool isPlaying = Playing;
         bool isBuffering = _playback.Player.PlaybackState == PlayerStateBuffering;
 
         _playPauseIcon.SetImageResource(isPlaying ? Resource.Drawable.ic_pause : Resource.Drawable.ic_play);
@@ -1202,7 +1234,18 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         long safeDuration = Math.Max(0L, durationMs);
         long safePosition = Math.Clamp(positionMs, 0L, safeDuration > 0 ? safeDuration : long.MaxValue);
 
-        _elapsedText.Text = FormatDuration(safePosition);
+        if (!_scrubbing)
+        {
+            _elapsedText.Text = FormatDuration(safePosition);
+        }
+        DateTime now = DateTime.Now;
+        if (_lastMinute != now.Minute)
+        {
+            _lastMinute = now.Minute;
+            BatteryManager? battery = GetSystemService(BatteryService) as BatteryManager;
+            int charge = battery?.GetIntProperty((int)BatteryProperty.Capacity) ?? -1;
+            _clock.Text = charge is >= 0 and <= 100 ? $"{now:HH:mm}   {charge}%" : $"{now:HH:mm}";
+        }
         if (_showRemainingTime && safeDuration > 0)
         {
             _durationText.Text = $"-{FormatDuration(Math.Max(0L, safeDuration - safePosition))}";
@@ -1241,6 +1284,18 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             return;
 
         int side = deltaMs > 0 ? 1 : -1;
+        GradientDrawable arc = new();
+        arc.SetShape(ShapeType.Oval);
+        arc.SetColor(Color.Argb(65, 255, 255, 255));
+        View flash = new(this) { Background = arc, ScaleX = 0.4f, ScaleY = 0.6f };
+        int width = _hudLayer.Width;
+        _hudLayer.AddView(flash, 0, new FrameLayout.LayoutParams(width, _hudLayer.Height, GravityFlags.Center)
+        {
+            LeftMargin = side < 0 ? -width / 2 : width / 2,
+            RightMargin = side < 0 ? width / 2 : -width / 2
+        });
+        flash.Animate()?.ScaleX(1f).ScaleY(1.3f).Alpha(0f).SetDuration(320)
+            .WithEndAction(new Java.Lang.Runnable(() => _hudLayer.RemoveView(flash))).Start();
         if (_seekBurstSide != side)
         {
             _seekBurstSide = side;
@@ -1279,8 +1334,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             float current = lp.ScreenBrightness;
             if (current < 0f)
             {
-                int sys = Settings.System.GetInt(ContentResolver, Settings.System.ScreenBrightness, 128);
-                current = Math.Clamp(sys / 255f, 0.05f, 1f);
+                current = 0.5f;
             }
             _brightnessNorm = Math.Clamp(current, 0.01f, 1f);
         }
@@ -1320,17 +1374,10 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         _meterIcon.SetImageResource(iconRes);
         _meterValue.Text = $"{(int)MathF.Round(clamped * 100f)}%";
 
-        int trackWidth = _meterTrack.LayoutParameters?.Width > 0 ? _meterTrack.LayoutParameters.Width : Dp(126);
-        ViewGroup.LayoutParams? fillLp = _meterFill.LayoutParameters;
-        if (fillLp is not null)
-        {
-            fillLp.Width = Math.Max(Dp(4), (int)MathF.Round(trackWidth * clamped));
-            _meterFill.LayoutParameters = fillLp;
-        }
-
+        _meterFill.PivotX = 0;
+        _meterFill.Animate()?.ScaleX(clamped).SetDuration(80L).Start();
         _uiHandler.RemoveCallbacks(_hideMeterHudAction!);
         AnimateViewVisibility(_meterHud, true);
-        _uiHandler.PostDelayed(_hideMeterHudAction!, MeterHudHideDelayMs);
     }
 
     private void ShowStatusToast(string text)
@@ -1347,7 +1394,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
             return;
 
         _isBoostActive = false;
-        _playback.SetPlaybackSpeed(_preBoostSpeed);
+        _playback.SetTemporarySpeedBoost(null);
         RefreshSpeedUi();
         AnimateViewVisibility(_speedBoostBadge, false);
     }
@@ -1366,11 +1413,67 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         _aspectChipLabel.Text = AspectModes[_aspectIndex].Label;
     }
 
+    private sealed class VideoBackCallback(VideoPlayerActivity owner) : AndroidX.Activity.OnBackPressedCallback(true)
+    {
+        public override void HandleOnBackPressed()
+        {
+            if (owner._isLocked)
+            {
+                owner.ShowLockOverlayTemporarily();
+                return;
+            }
+            owner.Finish();
+        }
+    }
+
+    private void ShowTracks()
+    {
+        List<string> labels = ["Автовыбор звука", "Отключить субтитры"];
+        List<TrackSelectionOverride> choices = new();
+        foreach (Tracks.Group group in _playback.Player.CurrentTracks!.Groups!)
+        {
+            if (group.Type != C.TrackTypeAudio && group.Type != C.TrackTypeText)
+            {
+                continue;
+            }
+            for (int i = 0; i < group.Length; i++)
+            {
+                if (!group.IsTrackSupported(i))
+                {
+                    continue;
+                }
+                AndroidX.Media3.Common.Format format = group.GetTrackFormat(i)!;
+                string type = group.Type == C.TrackTypeAudio ? "Звук" : "Субтитры";
+                labels.Add($"{type} · {format.Label ?? format.Language ?? (i + 1).ToString()}");
+                choices.Add(new TrackSelectionOverride(group.MediaTrackGroup!, i));
+            }
+        }
+        ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.audio_tracks), labels, index =>
+        {
+            TrackSelectionParameters.Builder builder = _playback.Player.TrackSelectionParameters!.BuildUpon()!;
+            if (index == 0)
+            {
+                builder.ClearOverridesOfType(C.TrackTypeAudio);
+            }
+            else if (index == 1)
+            {
+                builder.SetTrackTypeDisabled(C.TrackTypeText, true);
+            }
+            else
+            {
+                TrackSelectionOverride selection = choices[index - 2];
+                builder.SetTrackTypeDisabled(selection.Type, false);
+                builder.SetOverrideForType(selection);
+            }
+            _playback.Player.TrackSelectionParameters = builder.Build();
+        });
+    }
+
     private void ToggleOrientation()
     {
         ResOrientation current = Resources?.Configuration?.Orientation ?? ResOrientation.Portrait;
         RequestedOrientation = current == ResOrientation.Landscape
-            ? ScreenOrientation.Portrait
+            ? ScreenOrientation.SensorPortrait
             : ScreenOrientation.SensorLandscape;
     }
 
@@ -1421,10 +1524,14 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
 
         if (animate)
         {
+            _topBar.Animate()?.TranslationY(visible ? 0 : -Dp(18)).SetDuration(180).Start();
+            _bottomPanel.Animate()?.TranslationY(visible ? 0 : Dp(18)).SetDuration(180).Start();
             AnimateViewVisibility(_controlsLayer, visible);
         }
         else
         {
+            _topBar.TranslationY = visible ? 0 : -Dp(18);
+            _bottomPanel.TranslationY = visible ? 0 : Dp(18);
             _controlsLayer.Animate()?.Cancel();
             _controlsLayer.Alpha = visible ? 1f : 0f;
             _controlsLayer.Visibility = visible ? ViewStates.Visible : ViewStates.Gone;
@@ -1434,7 +1541,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
     private void ScheduleAutoHide()
     {
         _uiHandler.RemoveCallbacks(_autoHideAction!);
-        if (_controlsVisible && _playback.Player.PlayWhenReady && !IsInPictureInPictureMode && !_isLocked)
+        if (_controlsVisible && Playing && !IsInPictureInPictureMode && !_isLocked)
         {
             _uiHandler.PostDelayed(_autoHideAction!, AutoHideDelayMs);
         }
@@ -1502,6 +1609,13 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         }
     }
 
+    private RemoteAction CreateAction(int offset, int resource, string label)
+    {
+        Intent intent = new Intent(this, typeof(PipReceiver)).PutExtra(PipReceiver.OFFSET, offset);
+        PendingIntent action = PendingIntent.GetBroadcast(this, offset, intent, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent)!;
+        return new RemoteAction(Icon.CreateWithResource(this, resource)!, label, label, action);
+    }
+
     private PictureInPictureParams BuildPipParams()
     {
         VideoSize? size = _playback.Player.VideoSize;
@@ -1512,10 +1626,15 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         using Rational aspect = new((int)MathF.Round(ratio * PipAspectPrecision), PipAspectPrecision);
         using PictureInPictureParams.Builder builder = new();
         builder.SetAspectRatio(aspect);
+        builder.SetActions([
+            CreateAction(-SKIP_MS, Resource.Drawable.ic_rewind_10, "Назад на 10 секунд"),
+            CreateAction(0, Playing ? Resource.Drawable.ic_pause : Resource.Drawable.ic_play, Playing ? GetString(Resource.String.pause) : GetString(Resource.String.play)),
+            CreateAction(SKIP_MS, Resource.Drawable.ic_forward_10, "Вперёд на 10 секунд")
+        ]);
 
         if (OperatingSystem.IsAndroidVersionAtLeast(31))
         {
-            builder.SetAutoEnterEnabled(true);
+            builder.SetAutoEnterEnabled(_playback.Player.IsPlaying);
         }
 
         using Rect bounds = new();
@@ -1582,7 +1701,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
         View topBar,
         View bottomPanel,
         View centerCluster,
-        View lockOverlay) : Java.Lang.Object, IOnApplyWindowInsetsListener
+        View lockOverlay, View hud) : Java.Lang.Object, IOnApplyWindowInsetsListener
     {
         private readonly int _baseSide = ObsidianUiFactory.Dp(context, 14);
         private readonly int _baseTop = ObsidianUiFactory.Dp(context, 12);
@@ -1602,6 +1721,7 @@ public sealed class VideoPlayerActivity : Activity, IPlayerListener
 
             topBar.SetPadding(left, topBars.Top + _baseTop, right, ObsidianUiFactory.Dp(context, 18));
             bottomPanel.SetPadding(left, ObsidianUiFactory.Dp(context, 18), right, bottomBars.Bottom + _baseBottom);
+            hud.SetPadding(sideBars.Left, topBars.Top, sideBars.Right, bottomBars.Bottom);
             centerCluster.SetPadding(sideBars.Left, 0, sideBars.Right, 0);
             lockOverlay.SetPadding(left, 0, right, bottomBars.Bottom + ObsidianUiFactory.Dp(context, 24));
             return insets;

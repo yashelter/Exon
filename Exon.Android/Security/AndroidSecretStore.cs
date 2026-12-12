@@ -44,8 +44,8 @@ internal static class AndroidSecretStore
         }
         catch (Exception ex)
         {
-            ExonLog.Warn("Security", "AndroidKeyStore encryption failed; falling back to plaintext.", ex);
-            return plaintext;
+            ExonLog.Error("Security", "AndroidKeyStore encryption failed.", ex);
+            throw new InvalidOperationException("Не удалось защитить пароль в хранилище Android. Настройки не сохранены.", ex);
         }
     }
 

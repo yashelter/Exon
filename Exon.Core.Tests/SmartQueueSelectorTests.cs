@@ -11,6 +11,17 @@ namespace Exon.Core.Tests;
 public sealed class SmartQueueSelectorTests
 {
     [Fact]
+    public void SelectorHandlesEmptyAndUnprofiledTracks()
+    {
+        SmartQueueSelector selector = new();
+        Dictionary<string, TrackAudioProfile> profiles = new();
+        Assert.Empty(selector.SelectNextTracks([], profiles, null, null, count: 5));
+        TrackDescriptor first = MakeTrack("a", "One", 90f);
+        TrackDescriptor second = MakeTrack("b", "Two", 110f);
+        Assert.Equal(second, Assert.Single(selector.SelectNextTracks([first, second], profiles, null, first, count: 5)));
+    }
+
+    [Fact]
     public void SmartQueue_ConvergesToListenedCluster_AndRepelsEarlySkippedCluster()
     {
         var candidates = new List<TrackDescriptor>();

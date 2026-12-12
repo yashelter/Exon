@@ -10,7 +10,6 @@ namespace Exon.Core.Domain;
 public enum MediaSection : byte
 {
     Navidrome = 1,
-    LocalStorage = 2,
     YouTube = 3
 }
 
@@ -57,7 +56,8 @@ public sealed record TrackDescriptor(
     string? LocalVideoFilePath = null,
     string? CoverArtIdOrUrl = null,
     long FileSizeBytes = 0,
-    long UpdatedAtUnix = 0)
+    long UpdatedAtUnix = 0,
+    string? RelativePath = null)
 {
     public bool IsDownloadedLocally => !string.IsNullOrWhiteSpace(LocalFilePath);
 
@@ -86,7 +86,6 @@ public sealed record TrackDescriptor(
     public static string MakeId(MediaSection section, string externalId) => section switch
     {
         MediaSection.Navidrome => $"nav:{externalId}",
-        MediaSection.LocalStorage => $"loc:{externalId}",
         MediaSection.YouTube => $"yt:{externalId}",
         _ => throw new ArgumentOutOfRangeException(nameof(section), section, null)
     };

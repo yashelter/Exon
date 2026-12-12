@@ -43,8 +43,8 @@ public sealed class SmartQueueSelector
     private readonly LinkedList<string> _recentTrackLru = new();
     private readonly Dictionary<string, LinkedListNode<string>> _recentTrackNodes = new(StringComparer.Ordinal);
     private readonly Queue<string> _recentArtists = new(RecentArtistCooldownLimit);
-    private readonly Dictionary<string, SmartQueueTrackScore> _lastScores = new(StringComparer.Ordinal);
-    private readonly List<SmartQueueInfluenceEvent> _influenceHistory = new(MaxInfluenceHistory);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SmartQueueTrackScore> _lastScores = new(StringComparer.Ordinal);
+    private volatile SmartQueueInfluenceEvent[] _influenceHistory = [];
 
     private bool _hasSessionVector;
     private bool _manualBoostPending;
@@ -228,7 +228,7 @@ public sealed class SmartQueueSelector
         _recentTrackNodes.Clear();
         _recentArtists.Clear();
         _lastScores.Clear();
-        _influenceHistory.Clear();
+        _influenceHistory = [];
     }
 
     /// <summary>
@@ -559,9 +559,8 @@ public sealed class SmartQueueSelector
 
     private void AddInfluence(string kind, string title, string artist, string detail)
     {
-        _influenceHistory.Insert(0, new SmartQueueInfluenceEvent(DateTime.Now, kind, title, artist, detail));
-        if (_influenceHistory.Count > MaxInfluenceHistory)
-            _influenceHistory.RemoveAt(_influenceHistory.Count - 1);
+        _influenceHistory = [new SmartQueueInfluenceEvent(DateTime.Now, kind, title, artist, detail),
+            .. _influenceHistory.Take(MaxInfluenceHistory - 1)];
     }
 
     private void BlendIntoSessionVector(ReadOnlySpan<float> target, float alpha)

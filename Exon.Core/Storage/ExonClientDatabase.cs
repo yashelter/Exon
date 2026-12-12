@@ -16,7 +16,7 @@ internal partial class StorageJsonContext : JsonSerializerContext
 
 /// <summary>
 /// Local SQLite storage engine for Exon.Android (WAL mode, low-flash-wear batched transactions).
-/// Enforces strict separation between Navidrome, LocalStorage, and YouTube sections.
+/// Enforces strict separation between Navidrome and YouTube sections.
 /// </summary>
 public sealed partial class ExonClientDatabase : IDisposable
 {
@@ -29,7 +29,8 @@ public sealed partial class ExonClientDatabase : IDisposable
         {
             DataSource = databaseFilePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
+            Cache = SqliteCacheMode.Default,
+            ForeignKeys = true
         }.ToString();
 
         InitializeSchema();
@@ -37,8 +38,11 @@ public sealed partial class ExonClientDatabase : IDisposable
 
     private SqliteConnection OpenConnection()
     {
-        var conn = new SqliteConnection(_connectionString);
+        SqliteConnection conn = new(_connectionString);
         conn.Open();
+        using SqliteCommand command = conn.CreateCommand();
+        command.CommandText = "PRAGMA busy_timeout = 5000;";
+        command.ExecuteNonQuery();
         return conn;
     }
 
@@ -135,6 +139,7 @@ public sealed partial class ExonClientDatabase : IDisposable
                 retry_count INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE INDEX IF NOT EXISTS idx_sync_target ON pending_sync_actions(action_type, target_id);
             CREATE TABLE IF NOT EXISTS telemetry_outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subsonic_id TEXT NOT NULL,
@@ -164,10 +169,13 @@ public sealed partial class ExonClientDatabase : IDisposable
                 video_id TEXT NOT NULL UNIQUE,
                 quality INTEGER NOT NULL,
                 started INTEGER NOT NULL DEFAULT 0,
-                network_retries INTEGER NOT NULL DEFAULT 0
+                network_retries INTEGER NOT NULL DEFAULT 0,
+                title TEXT,
+                paused INTEGER NOT NULL DEFAULT 0
             );
             """;
         cmd.ExecuteNonQuery();
+        MigrateYouTubeJobs(conn);
     }
 
     public string? GetSetting(string key)
@@ -198,14 +206,14 @@ public sealed partial class ExonClientDatabase : IDisposable
         return long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) ? v : 0L;
     }
 
-    public void UpsertTracks(IReadOnlyList<TrackDescriptor> tracks, bool preserveLocalPaths = true)
+    public void UpsertTracks(IReadOnlyList<TrackDescriptor> tracks, bool preserveLocalPaths = true, bool preserveEngagement = false)
     {
         if (tracks.Count == 0)
             return;
 
         using var conn = OpenConnection();
         using var tx = conn.BeginTransaction();
-        UpsertTracks(conn, tx, tracks, preserveLocalPaths);
+        UpsertTracks(conn, tx, tracks, preserveLocalPaths, preserveEngagement);
         tx.Commit();
     }
 
@@ -252,7 +260,11 @@ public sealed partial class ExonClientDatabase : IDisposable
                 bitrate_kbps = excluded.bitrate_kbps,
                 sample_rate_hz = excluded.sample_rate_hz,
                 bit_depth = excluded.bit_depth,
-                is_favorite = {(preserveEngagement ? "tracks.is_favorite" : "excluded.is_favorite")},
+                is_favorite = CASE WHEN excluded.section = {(int)MediaSection.Navidrome}
+                    AND EXISTS (SELECT 1 FROM pending_sync_actions
+                        WHERE action_type = {(int)PendingActionType.SetFavorite} AND target_id = excluded.external_id)
+                    THEN tracks.is_favorite
+                    ELSE {(preserveEngagement ? "tracks.is_favorite" : "excluded.is_favorite")} END,
                 rg_track_db = COALESCE(excluded.rg_track_db, tracks.rg_track_db),
                 rg_peak = COALESCE(excluded.rg_peak, tracks.rg_peak),
                 cover_art = COALESCE(excluded.cover_art, tracks.cover_art),
@@ -308,14 +320,16 @@ public sealed partial class ExonClientDatabase : IDisposable
         }
     }
 
-    public List<TrackDescriptor> GetTracks(MediaSection section, bool favoritesOnly = false, string? searchQuery = null)
+    public List<TrackDescriptor> GetTracks(MediaSection section, bool favoritesOnly = false, string? searchQuery = null,
+        bool newestFirst = false, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
 
         string favFilter = favoritesOnly ? "AND is_favorite = 1" : string.Empty;
         string searchFilter = !string.IsNullOrWhiteSpace(searchQuery)
-            ? "AND (title LIKE $q OR artist LIKE $q OR album LIKE $q)"
+            ? "AND (title LIKE $q ESCAPE '!' OR artist LIKE $q ESCAPE '!' OR album LIKE $q ESCAPE '!')"
             : string.Empty;
 
         cmd.CommandText = $"""
@@ -325,16 +339,20 @@ public sealed partial class ExonClientDatabase : IDisposable
                    local_file_path, local_video_path, cover_art, file_size_bytes, updated_unix
             FROM tracks
             WHERE section = $sec {favFilter} {searchFilter}
-            ORDER BY title COLLATE NOCASE ASC;
+            ORDER BY {(newestFirst ? "rowid DESC" : "title COLLATE NOCASE ASC")};
             """;
         cmd.Parameters.AddWithValue("$sec", (int)section);
         if (!string.IsNullOrWhiteSpace(searchQuery))
-            cmd.Parameters.AddWithValue("$q", $"%{searchQuery.Trim()}%");
+        {
+            string literal = searchQuery.Trim().Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
+            cmd.Parameters.AddWithValue("$q", $"%{literal}%");
+        }
 
         var list = new List<TrackDescriptor>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
+            cancellationToken.ThrowIfCancellationRequested();
             list.Add(ReadTrack(reader));
         }
         return list;
@@ -361,13 +379,24 @@ public sealed partial class ExonClientDatabase : IDisposable
     /// </summary>
     public void SetTrackFavorite(string trackId, bool isFavorite)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE tracks SET is_favorite = $fav, updated_unix = $now WHERE id = $id;";
+        using SqliteConnection conn = OpenConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE tracks SET is_favorite = $fav, updated_unix = $now WHERE id = $id;
+            DELETE FROM pending_sync_actions WHERE action_type = $type AND target_id =
+                (SELECT external_id FROM tracks WHERE id = $id AND section = $section);
+            INSERT INTO pending_sync_actions(action_type, target_id, payload_json, created_unix)
+                SELECT $type, external_id, CAST($fav AS TEXT), $now FROM tracks WHERE id = $id AND section = $section;
+            """;
+        cmd.Parameters.AddWithValue("$section", (int)MediaSection.Navidrome);
+        cmd.Parameters.AddWithValue("$type", (int)PendingActionType.SetFavorite);
         cmd.Parameters.AddWithValue("$fav", isFavorite ? 1 : 0);
         cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         cmd.Parameters.AddWithValue("$id", trackId);
         cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     public void SetTrackLocalPath(string trackId, string? localAudioPath, string? localVideoPath = null)
@@ -451,6 +480,44 @@ public sealed partial class ExonClientDatabase : IDisposable
 
         tx.Commit();
         return updatedPlayCount;
+    }
+
+    public void MergeServerAffinities(IReadOnlyList<UserTrackAffinity> affinities)
+    {
+        using SqliteConnection conn = OpenConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO user_affinity (track_id, completed_plays, early_skips, ema_completion, last_played_unix)
+            VALUES ($id, $plays, $skips, $ratio, $time)
+            ON CONFLICT(track_id) DO UPDATE SET
+                completed_plays = MAX(user_affinity.completed_plays, excluded.completed_plays),
+                early_skips = MAX(user_affinity.early_skips, excluded.early_skips),
+                ema_completion = CASE WHEN excluded.last_played_unix >= user_affinity.last_played_unix
+                    THEN excluded.ema_completion ELSE user_affinity.ema_completion END,
+                last_played_unix = MAX(user_affinity.last_played_unix, excluded.last_played_unix);
+            """;
+        SqliteParameter id = cmd.Parameters.Add("$id", SqliteType.Text);
+        SqliteParameter plays = cmd.Parameters.Add("$plays", SqliteType.Integer);
+        SqliteParameter skips = cmd.Parameters.Add("$skips", SqliteType.Integer);
+        SqliteParameter ratio = cmd.Parameters.Add("$ratio", SqliteType.Real);
+        SqliteParameter time = cmd.Parameters.Add("$time", SqliteType.Integer);
+        foreach (UserTrackAffinity affinity in affinities)
+        {
+            if (!affinity.TrackId.StartsWith("nav:", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            id.Value = affinity.TrackId;
+            plays.Value = affinity.CompletedPlays;
+            skips.Value = affinity.EarlySkips;
+            ratio.Value = affinity.EmaCompletionRatio;
+            time.Value = affinity.LastPlayedUnix;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     public Dictionary<string, UserTrackAffinity> GetAllAffinities()
@@ -574,7 +641,7 @@ public sealed partial class ExonClientDatabase : IDisposable
 
     /// <summary>
     /// Creates or updates a playlist strictly bound to a single MediaSection.
-    /// Rejects cross-section tracks so Navidrome, LocalStorage, and YouTube remain isolated.
+    /// Rejects cross-section tracks so Navidrome and YouTube remain isolated.
     /// </summary>
     public void SavePlaylist(PlaylistSummary playlist, IReadOnlyList<string>? orderedTrackIds = null)
     {
@@ -648,8 +715,9 @@ public sealed partial class ExonClientDatabase : IDisposable
         tx.Commit();
     }
 
-    public List<PlaylistSummary> GetPlaylists(MediaSection section)
+    public List<PlaylistSummary> GetPlaylists(MediaSection section, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -669,6 +737,7 @@ public sealed partial class ExonClientDatabase : IDisposable
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
+            cancellationToken.ThrowIfCancellationRequested();
             list.Add(new PlaylistSummary(
                 Id: r.GetString(0),
                 Section: (MediaSection)r.GetInt32(1),
@@ -744,11 +813,24 @@ public sealed partial class ExonClientDatabase : IDisposable
 
     public void DeletePlaylist(string playlistId)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM playlists WHERE id = $id;";
+        using SqliteConnection conn = OpenConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            DELETE FROM pending_sync_actions
+            WHERE action_type IN ($create, $update, $delete)
+              AND EXISTS (SELECT 1 FROM playlists WHERE id = $id AND section = $nav
+                          AND (target_id = playlists.id OR target_id = playlists.external_id));
+            DELETE FROM playlists WHERE id = $id;
+            """;
         cmd.Parameters.AddWithValue("$id", playlistId);
+        cmd.Parameters.AddWithValue("$nav", (int)MediaSection.Navidrome);
+        cmd.Parameters.AddWithValue("$create", (int)PendingActionType.CreatePlaylist);
+        cmd.Parameters.AddWithValue("$update", (int)PendingActionType.UpdatePlaylist);
+        cmd.Parameters.AddWithValue("$delete", (int)PendingActionType.DeletePlaylist);
         cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     public List<(string TrackId, string? LocalFilePath)> DeleteMissingNavidromeTracks(IReadOnlySet<string> validTrackIds)
@@ -948,6 +1030,33 @@ public sealed partial class ExonClientDatabase : IDisposable
         return list;
     }
 
+    public long? GetPendingFavoriteId(string externalId)
+    {
+        using SqliteConnection conn = OpenConnection();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT MAX(id) FROM pending_sync_actions WHERE action_type = $type AND target_id = $id;";
+        cmd.Parameters.AddWithValue("$type", (int)PendingActionType.SetFavorite);
+        cmd.Parameters.AddWithValue("$id", externalId);
+        return cmd.ExecuteScalar() as long?;
+    }
+
+    public void RetryPendingSyncAction(long actionId)
+    {
+        const int RETRY_LIMIT = 5;
+        using SqliteConnection conn = OpenConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE pending_sync_actions SET retry_count = retry_count + 1 WHERE id = $id;
+            DELETE FROM pending_sync_actions WHERE id = $id AND retry_count >= $limit;
+            """;
+        cmd.Parameters.AddWithValue("$id", actionId);
+        cmd.Parameters.AddWithValue("$limit", RETRY_LIMIT);
+        cmd.ExecuteNonQuery();
+        tx.Commit();
+    }
+
     public void CompletePendingSyncAction(long actionId)
     {
         using var conn = OpenConnection();
@@ -1102,6 +1211,25 @@ public sealed partial class ExonClientDatabase : IDisposable
         cmd.ExecuteNonQuery();
     }
 
+    public IReadOnlyList<YouTubeDownloadRecord> GetYouTubeDownloads()
+    {
+        using SqliteConnection connection = OpenConnection();
+        using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT track_id, video_id, title, author, duration_ms, audio_path, video_path,
+                   total_bytes, last_position_ms, preferred_speed, is_fully_watched,
+                   downloaded_unix, last_watched_unix
+            FROM youtube_downloads;
+            """;
+        List<YouTubeDownloadRecord> downloads = new();
+        using SqliteDataReader reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            downloads.Add(ReadYouTubeRecord(reader));
+        }
+        return downloads;
+    }
+
     public YouTubeDownloadRecord? GetYouTubeDownload(string trackId)
     {
         using var conn = OpenConnection();
@@ -1136,7 +1264,8 @@ public sealed partial class ExonClientDatabase : IDisposable
     /// Never evicts items marked as Favorite ("Понравившиеся") or referenced in any YouTube playlist.
     /// Prioritizes fully watched videos before unwatched ones.
     /// </summary>
-    public IReadOnlyList<YouTubeDownloadRecord> SelectYouTubeEvictionCandidates(long maxQuotaBytes, string? keepTrackId = null)
+    public IReadOnlyList<YouTubeDownloadRecord> SelectYouTubeEvictionCandidates(
+        long maxQuotaBytes, string? keepTrackId = null, string? playingTrackId = null)
     {
         if (maxQuotaBytes <= 0)
             return new List<YouTubeDownloadRecord>();
@@ -1166,9 +1295,11 @@ public sealed partial class ExonClientDatabase : IDisposable
             WHERE COALESCE(t.is_favorite, 0) = 0
               AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = yd.track_id)
               AND ($keep IS NULL OR yd.track_id <> $keep)
+              AND ($playing IS NULL OR yd.track_id <> $playing)
             ORDER BY yd.is_fully_watched DESC, yd.last_watched_unix ASC;
             """;
         cmd.Parameters.AddWithValue("$keep", (object?)keepTrackId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$playing", (object?)playingTrackId ?? DBNull.Value);
 
         long accumulated = 0;
         using var r = cmd.ExecuteReader();

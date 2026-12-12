@@ -1,4 +1,5 @@
 using Android.App;
+using Exon.Android.UI.Obsidian;
 using Android.Content;
 using Android.OS;
 using Android.Widget;
@@ -11,9 +12,9 @@ namespace Exon.Android.Sections.YouTube;
 /// so videos/podcasts can be queued for local download without even opening WebView.
 /// </summary>
 [Activity(
-    Label = "Скачать в Exon (YouTube)",
+    Label = "@string/youtube_share_label",
     Exported = true,
-    Theme = "@style/Theme.Material3.Dark.Dialog")]
+    Theme = "@style/Theme.Exon.Obsidian")]
 [IntentFilter(
     new[] { Intent.ActionSend },
     Categories = new[] { Intent.CategoryDefault },
@@ -29,50 +30,38 @@ public sealed class ShareReceiverActivity : Activity
 
         if (string.IsNullOrWhiteSpace(videoId))
         {
-            Toast.MakeText(this, "В переданном тексте не найдена ссылка на YouTube", ToastLength.Short)?.Show();
+            Toast.MakeText(this, GetString(Resource.String.youtube_no_url), ToastLength.Short)?.Show();
             Finish();
             return;
         }
 
         string[] options =
         {
-            "Видео со звуком до 1080p",
-            "Видео со звуком до 720p",
-            "Только аудио"
+            GetString(Resource.String.youtube_video_1080),
+            GetString(Resource.String.youtube_video_720),
+            GetString(Resource.String.youtube_audio_only)
         };
 
-        new AlertDialog.Builder(this)
-            .SetTitle($"Скачать с YouTube ({videoId})")!
-            .SetItems(options, (_, args) =>
+        ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.youtube_share_title), options, index =>
+        {
+            YouTubeDownloadQuality quality = index switch
             {
-                YouTubeDownloadQuality quality = args.Which switch
-                {
-                    0 => YouTubeDownloadQuality.Video1080p,
-                    1 => YouTubeDownloadQuality.Video720p,
-                    _ => YouTubeDownloadQuality.AudioOnlyOpus
-                };
+                0 => YouTubeDownloadQuality.Video1080p,
+                1 => YouTubeDownloadQuality.Video720p,
+                _ => YouTubeDownloadQuality.AudioOnlyOpus
+            };
 
-                try
-                {
-                    bool queued = ExonApp.Services.YouTubeDownloads.Enqueue(videoId, quality);
-                    string message = queued ? "Загрузка YouTube добавлена в очередь." : "Ролик уже в очереди загрузок.";
-                    Toast.MakeText(this, message, ToastLength.Short)?.Show();
-                }
-                catch (Exception ex)
-                {
-                    ExonLog.Error("YouTube", $"Could not schedule shared video {videoId}.", ex);
-                    Toast.MakeText(this, "Ошибка YouTube — детали в Настройки → Логи", ToastLength.Short)?.Show();
-                }
-                Finish();
-            })!
-            .SetOnCancelListener(new FinishOnCancel(this))!
-            .Show();
-    }
-
-    private sealed class FinishOnCancel : Java.Lang.Object, IDialogInterfaceOnCancelListener
-    {
-        private readonly Activity _activity;
-        public FinishOnCancel(Activity activity) => _activity = activity;
-        public void OnCancel(IDialogInterface? dialog) => _activity.Finish();
+            try
+            {
+                bool queued = ExonApp.Services.YouTubeDownloads.Enqueue(videoId, quality);
+                string message = queued ? GetString(Resource.String.youtube_queued) : GetString(Resource.String.youtube_already_queued);
+                Toast.MakeText(this, message, ToastLength.Short)?.Show();
+            }
+            catch (Exception ex)
+            {
+                ExonLog.Error("YouTube", $"Could not schedule shared video {videoId}.", ex);
+                Toast.MakeText(this, GetString(Resource.String.youtube_failed), ToastLength.Short)?.Show();
+            }
+        }, Finish);
     }
 }

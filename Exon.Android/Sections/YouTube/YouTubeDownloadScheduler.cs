@@ -18,7 +18,9 @@ public sealed record YouTubeDownloadQueueItem(
     bool IsActive,
     string StatusText,
     int? Percent,
-    int NetworkRetries);
+    int NetworkRetries,
+    string Title,
+    bool IsPaused);
 
 public sealed class YouTubeDownloadScheduler(
     Context context, ExonClientDatabase database, YouTubeDownloadService downloader)
@@ -27,7 +29,12 @@ public sealed class YouTubeDownloadScheduler(
     private const string CHANNEL_ID = "youtube_downloads";
     private const int NOTIFICATION_OFFSET = 10_000;
     private const int MAX_NETWORK_RETRIES = 2;
-    private readonly ConcurrentDictionary<int, object> _running = new();
+    private sealed class DownloadRun
+    {
+        public volatile bool Paused;
+    }
+
+    private readonly ConcurrentDictionary<int, DownloadRun> _running = new();
     private readonly ConcurrentDictionary<int, YouTubeDownloadProgress> _liveProgress = new();
     private readonly object _scheduleSync = new();
     private volatile bool _channelCreated;
@@ -38,13 +45,13 @@ public sealed class YouTubeDownloadScheduler(
 
     public IReadOnlyList<YouTubeDownloadQueueItem> GetQueueSnapshot()
     {
-        var jobs = database.GetDetailedPendingYouTubeJobs();
-        var list = new List<YouTubeDownloadQueueItem>(jobs.Count);
-        foreach (var j in jobs)
+        IReadOnlyList<YouTubeDownloadJobDetail> jobs = database.GetDetailedPendingYouTubeJobs();
+        List<YouTubeDownloadQueueItem> list = new(jobs.Count);
+        foreach (YouTubeDownloadJobDetail j in jobs)
         {
-            bool active = _running.ContainsKey(j.Id);
-            _liveProgress.TryGetValue(j.Id, out var prog);
-            string status = prog?.Message ?? (active ? "Подготовка потоков..." : (j.Started ? "Возобновление..." : "В очереди"));
+            bool active = !j.IsPaused && _running.ContainsKey(j.Id);
+            _liveProgress.TryGetValue(j.Id, out YouTubeDownloadProgress? prog);
+            string status = j.IsPaused ? context.GetString(Resource.String.youtube_paused) : prog?.Message ?? (active ? context.GetString(Resource.String.youtube_preparing) : (j.Started ? context.GetString(Resource.String.youtube_resuming) : context.GetString(Resource.String.youtube_pending)));
             list.Add(new YouTubeDownloadQueueItem(
                 j.Id,
                 j.VideoId,
@@ -52,18 +59,43 @@ public sealed class YouTubeDownloadScheduler(
                 active,
                 status,
                 prog?.Percent,
-                j.NetworkRetries));
+                j.NetworkRetries,
+                j.Title,
+                j.IsPaused));
         }
         return list;
     }
 
     public void CancelJob(int id) => Cancel(id);
 
-    public bool Enqueue(string input, YouTubeDownloadQuality quality)
+    public void PauseJob(int id)
+    {
+        if (database.SetYouTubeJobPaused(id, true))
+        {
+            if (_running.TryGetValue(id, out DownloadRun? run))
+            {
+                run.Paused = true;
+            }
+            StopTransfer(id);
+            QueueChanged?.Invoke();
+            ScheduleNextPending();
+        }
+    }
+
+    public void ResumeJob(int id)
+    {
+        if (database.SetYouTubeJobPaused(id, false))
+        {
+            QueueChanged?.Invoke();
+            ScheduleNextPending();
+        }
+    }
+
+    public bool Enqueue(string input, YouTubeDownloadQuality quality, string? title = null, bool updateQuality = true)
     {
         string videoId = YouTubeDownloadService.TryExtractVideoId(input)
-            ?? throw new ArgumentException("Не удалось распознать ссылку или ID ролика YouTube.");
-        int? jobId = database.TryCreateYouTubeJob(videoId, (int)quality);
+            ?? throw new ArgumentException(context.GetString(Resource.String.youtube_invalid_link));
+        int? jobId = database.TryCreateYouTubeJob(videoId, (int)quality, title, updateQuality);
         if (jobId is null)
         {
             return false;
@@ -100,11 +132,6 @@ public sealed class YouTubeDownloadScheduler(
 
             IReadOnlyList<PendingYouTubeDownloadJob> pendingJobs = database.GetPendingYouTubeJobs();
             if (pendingJobs.Count == 0)
-            {
-                return;
-            }
-
-            if (OperatingSystem.IsAndroidVersionAtLeast(34) && !IsProcessInForeground())
             {
                 return;
             }
@@ -161,7 +188,7 @@ public sealed class YouTubeDownloadScheduler(
     {
         ActivityManager.RunningAppProcessInfo info = new();
         ActivityManager.GetMyMemoryState(info);
-        return info.Importance <= Importance.ForegroundService;
+        return info.Importance <= Importance.Foreground;
     }
 
     private void Schedule(int id)
@@ -176,7 +203,7 @@ public sealed class YouTubeDownloadScheduler(
         using Constraints constraints = new Constraints.Builder().SetRequiredNetworkType(AndroidX.Work.NetworkType.Connected!).Build();
         using OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(Java.Lang.Class.FromType(typeof(YouTubeDownloadWorker)))
             .SetInputData(input).SetConstraints(constraints).Build() as OneTimeWorkRequest
-            ?? throw new InvalidOperationException("Не удалось создать фоновое задание YouTube.");
+            ?? throw new InvalidOperationException(context.GetString(Resource.String.youtube_creation_failed));
         WorkManager.GetInstance(context).EnqueueUniqueWork(WorkName(id), ExistingWorkPolicy.Keep!, request);
     }
 
@@ -191,19 +218,38 @@ public sealed class YouTubeDownloadScheduler(
         }
 
         using ComponentName service = new(context, Java.Lang.Class.FromType(typeof(YouTubeTransferJobService)));
-        using JobInfo job = new JobInfo.Builder(id, service)
-            .SetRequiredNetworkType(global::Android.App.Job.NetworkType.Any)!
-            .SetUserInitiated(true)!
-            .Build()!;
-        if (jobs.Schedule(job) != JobScheduler.ResultSuccess)
+        if (IsProcessInForeground())
         {
-            throw new InvalidOperationException("Android не смог запланировать загрузку YouTube.");
+            try
+            {
+                if (TryScheduleTransfer(jobs, id, service, userInitiated: true))
+                {
+                    return;
+                }
+            }
+            catch (Java.Lang.Exception ex) when (ex is Java.Lang.SecurityException or Java.Lang.IllegalStateException)
+            {
+                ExonLog.Warn("YouTube", $"Android rejected user-initiated job {id}, retrying as background work.", ex);
+            }
+        }
+        if (!TryScheduleTransfer(jobs, id, service, userInitiated: false))
+        {
+            throw new InvalidOperationException(context.GetString(Resource.String.youtube_scheduling_failed));
         }
     }
 
-    internal void Cancel(int id)
+    [SupportedOSPlatform("android34.0")]
+    private static bool TryScheduleTransfer(JobScheduler jobs, int id, ComponentName service, bool userInitiated)
     {
-        database.RemoveYouTubeJob(id);
+        using JobInfo job = new JobInfo.Builder(id, service)
+            .SetRequiredNetworkType(global::Android.App.Job.NetworkType.Any)!
+            .SetUserInitiated(userInitiated)!
+            .Build()!;
+        return jobs.Schedule(job) == JobScheduler.ResultSuccess;
+    }
+
+    private void StopTransfer(int id)
+    {
         if (OperatingSystem.IsAndroidVersionAtLeast(34))
         {
             GetJobScheduler().Cancel(id);
@@ -218,15 +264,21 @@ public sealed class YouTubeDownloadScheduler(
             manager.Cancel(NotificationId(id));
         }
         _liveProgress.TryRemove(id, out _);
-        ExonLog.Info("YouTube", $"Задание загрузки {id} отменено пользователем.");
+    }
+
+    internal void Cancel(int id)
+    {
+        database.RemoveYouTubeJob(id);
+        StopTransfer(id);
+        ExonLog.Info("YouTube", $"Download job {id} cancelled by user.");
         QueueChanged?.Invoke();
-        Finished?.Invoke("Загрузка YouTube отменена.");
+        Finished?.Invoke(context.GetString(Resource.String.youtube_canceled));
         ScheduleNextPending();
     }
 
     internal void FailAndCleanupJob(int id, string message)
     {
-        if (database.HasYouTubeJob(id))
+        if (database.HasYouTubeJob(id, includePaused: false))
         {
             database.RemoveYouTubeJob(id);
             _liveProgress.TryRemove(id, out _);
@@ -238,14 +290,14 @@ public sealed class YouTubeDownloadScheduler(
 
     private JobScheduler GetJobScheduler() =>
         (JobScheduler?)context.GetSystemService(Context.JobSchedulerService)
-        ?? throw new InvalidOperationException("Android JobScheduler недоступен.");
+        ?? throw new InvalidOperationException(context.GetString(Resource.String.youtube_unavailable));
 
     private static string WorkName(int id) => $"youtube-download-{id}";
 
     internal async Task<bool> RunAsync(
         int id, IProgress<YouTubeDownloadProgress> progress, CancellationToken cancellationToken)
     {
-        object runToken = new();
+        DownloadRun runToken = new();
         if (!_running.TryAdd(id, runToken))
         {
             return true;
@@ -265,23 +317,27 @@ public sealed class YouTubeDownloadScheduler(
             try
             {
                 ExonLog.Info("YouTube", $"Starting download {job.VideoId}, job {id}, quality {(YouTubeDownloadQuality)job.Quality}.");
-                _liveProgress[id] = new YouTubeDownloadProgress("Загрузка...", 0);
+                _liveProgress[id] = new YouTubeDownloadProgress(context.GetString(Resource.String.youtube_downloading), 0);
                 QueueChanged?.Invoke();
 
                 object progressSync = new();
                 long lastUiTicks = 0;
-                var trackedProgress = new CallbackProgress<YouTubeDownloadProgress>(p =>
+                CallbackProgress<YouTubeDownloadProgress> trackedProgress = new(p =>
                 {
                     bool shouldNotifyUi = false;
                     lock (progressSync)
                     {
-                        if (Volatile.Read(ref runCompleted) != 0
-                            || !_running.TryGetValue(id, out object? activeToken)
+                        if (runToken.Paused || cancellationToken.IsCancellationRequested || Volatile.Read(ref runCompleted) != 0
+                            || !_running.TryGetValue(id, out DownloadRun? activeToken)
                             || !ReferenceEquals(activeToken, runToken))
                         {
                             return;
                         }
 
+                        if (!string.IsNullOrWhiteSpace(p.Title))
+                        {
+                            database.SetYouTubeJobTitle(id, p.Title);
+                        }
                         _liveProgress[id] = p;
                         long nowTicks = Environment.TickCount64;
                         if (p.Percent is null or 100 || nowTicks - lastUiTicks >= 200)
@@ -304,37 +360,44 @@ public sealed class YouTubeDownloadScheduler(
                 _liveProgress.TryRemove(id, out _);
                 QueueChanged?.Invoke();
                 TrackCompleted?.Invoke(track);
-                Finished?.Invoke($"Готово: {track.Title}");
+                Finished?.Invoke(track.HasLocalVideo
+                    ? $"Готово: {track.Title} · {track.Album}"
+                    : $"Готово: {track.Title}");
                 scheduleNext = true;
             }
             catch (YouTubeDownloadBusyException)
             {
-                return database.HasYouTubeJob(id);
+                return database.HasYouTubeJob(id, includePaused: false);
             }
             catch (OperationCanceledException)
             {
-                bool stillPending = database.HasYouTubeJob(id);
+                bool stillPending = database.HasYouTubeJob(id, includePaused: false);
                 scheduleNext = !stillPending;
                 return stillPending;
             }
             catch (Exception ex)
             {
+                if (runToken.Paused)
+                {
+                    return false;
+                }
+
                 if (IsTransientNetworkFailure(ex) && database.TryRetryYouTubeJob(id, MAX_NETWORK_RETRIES))
                 {
-                    ExonLog.Warn("YouTube", $"Попытка загрузки {job.VideoId} (job {id}) прервана сетевым сбоем, запланирован повтор: {ex.Message}", ex);
+                    ExonLog.Warn("YouTube", $"Network failure on {job.VideoId}, job {id}. Retrying: {ex.Message}", ex);
                     return true;
                 }
 
                 ExonLog.Error("YouTube", $"Download failed for {job.VideoId}, job {id}: {ex.Message}", ex);
-                if (database.HasYouTubeJob(id))
+                if (database.HasYouTubeJob(id, includePaused: false))
                 {
                     database.RemoveYouTubeJob(id);
                     string message = FindAuthRequired(ex)?.Message
                         ?? (IsTooManyRequests(ex)
-                            ? "YouTube ограничил частоту запросов. Повторите попытку позже."
+                            ? context.GetString(Resource.String.youtube_rate_limited)
                             : IsDiskFull(ex)
-                                ? "Недостаточно места для загрузки YouTube."
-                                : "Ошибка YouTube — детали в Настройки → Логи.");
+                                ? context.GetString(Resource.String.youtube_no_space)
+                                : context.GetString(Resource.String.youtube_failure));
                     Finished?.Invoke(message);
                 }
                 scheduleNext = true;
@@ -344,10 +407,10 @@ public sealed class YouTubeDownloadScheduler(
         finally
         {
             Volatile.Write(ref runCompleted, 1);
-            _running.TryRemove(new KeyValuePair<int, object>(id, runToken));
+            _running.TryRemove(new KeyValuePair<int, DownloadRun>(id, runToken));
             _liveProgress.TryRemove(id, out _);
             QueueChanged?.Invoke();
-            if (scheduleNext)
+            if (runToken.Paused || scheduleNext)
             {
                 ScheduleNextPending();
             }
@@ -398,10 +461,14 @@ public sealed class YouTubeDownloadScheduler(
         NotificationManager manager = (NotificationManager)context.GetSystemService(Context.NotificationService)!;
         if (!_channelCreated)
         {
-            using NotificationChannel channel = new(CHANNEL_ID, "Загрузки YouTube", NotificationImportance.Low);
+            using NotificationChannel channel = new(CHANNEL_ID, context.GetString(Resource.String.youtube_notification_channel), NotificationImportance.Low);
             manager.CreateNotificationChannel(channel);
             _channelCreated = true;
         }
+        using Intent open = new(context, typeof(MainActivity));
+        open.AddFlags(ActivityFlags.SingleTop | ActivityFlags.ClearTop);
+        using PendingIntent openIntent = PendingIntent.GetActivity(context, id, open,
+            PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
         using Intent cancel = new(context, typeof(CancelYouTubeDownloadReceiver));
         cancel.SetAction($"com.exon.player.CANCEL_YT_{id}");
         cancel.PutExtra(JOB_KEY, id);
@@ -409,10 +476,11 @@ public sealed class YouTubeDownloadScheduler(
             PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
         using global::Android.Graphics.Drawables.Icon cancelIcon =
             global::Android.Graphics.Drawables.Icon.CreateWithResource(context, Resource.Drawable.ic_download)!;
-        using Notification.Action action = new Notification.Action.Builder(cancelIcon, "Отменить", cancelIntent)
+        using Notification.Action action = new Notification.Action.Builder(cancelIcon, context.GetString(Resource.String.youtube_cancel), cancelIntent)
             .Build();
         using Notification.Builder builder = new(context, CHANNEL_ID);
-        return builder.SetContentTitle("Загрузка YouTube")!
+        return builder.SetContentTitle(context.GetString(Resource.String.youtube_notification_title))!
+            .SetContentIntent(openIntent)!
             .SetContentText(progress.Message)!
             .SetSmallIcon(Resource.Drawable.ic_download)!
             .SetOnlyAlertOnce(true)!

@@ -6,6 +6,30 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="colorPrimary">@color/obsidian_accent</item>
+        <item name="colorSecondary">@color/obsidian_accent</item>
+        <item name="colorSurface">@color/obsidian_surface</item>
+        <item name="colorControlActivated">@color/obsidian_accent</item>
+        <item name="colorOnPrimary">@color/obsidian_bg</item>
+        <item name="colorOnSurface">@color/obsidian_text</item>
+        <item name="android:colorAccent">@color/obsidian_accent</item>
+        <item name="android:colorBackground">@color/obsidian_bg</item>
+        <item name="android:textColorHighlight">#5538BDF8</item>
+        <item name="bottomSheetDialogTheme">@style/ExonSheet</item>
     </style>
+    <style name="ExonSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/ExonSheetSurface</item>
+    </style>
+    <style name="ExonSheetSurface" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="backgroundTint">@color/obsidian_surface</item>
+        <item name="shapeAppearanceOverlay">@style/ExonSheetCorners</item>
+    </style>
+    <style name="ExonSheetCorners">
+        <item name="cornerSizeTopLeft">24dp</item>
+        <item name="cornerSizeTopRight">24dp</item>
+    </style>
+    <color name="obsidian_accent">#38BDF8</color>
+    <color name="obsidian_surface">#0E141E</color>
+    <color name="obsidian_text">#F8FAFC</color>
     <color name="obsidian_bg">#06090E</color>
 </resources>

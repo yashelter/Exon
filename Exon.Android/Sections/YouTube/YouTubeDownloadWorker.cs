@@ -95,7 +95,9 @@ public sealed class YouTubeDownloadWorker : ListenableWorker
             {
                 Volatile.Write(ref finished, 1);
             }
-            result.SetCancelled();
+            result.Set(ExonApp.Services.Database.HasYouTubeJob(id, includePaused: false)
+                ? Result.InvokeRetry()
+                : Result.InvokeSuccess());
         }
         catch (Exception ex)
         {

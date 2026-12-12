@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -12,6 +12,14 @@ using Android.OS;
 using Android.Provider;
 using Android.Util;
 using Android.Views;
+using Android.Views.Animations;
+using RepeatMode = Exon.Core.Domain.RepeatMode;
+using Android.Views.InputMethods;
+using Android.Animation;
+using Google.Android.Material.TextField;
+using Google.Android.Material.Dialog;
+using Google.Android.Material.BottomSheet;
+using Google.Android.Material.ProgressIndicator;
 using Android.Widget;
 using AndroidX.AppCompat.App;
 using AndroidX.Core.View;
@@ -31,7 +39,7 @@ namespace Exon.Android;
     MainLauncher = true,
     LaunchMode = LaunchMode.SingleTask,
     ConfigurationChanges = ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.Orientation)]
-public sealed class MainActivity : AppCompatActivity
+public sealed partial class MainActivity : AppCompatActivity
 {
     private const long PLAYBACK_PROGRESS_INTERVAL_MS = 450;
 
@@ -61,12 +69,27 @@ public sealed class MainActivity : AppCompatActivity
     private int _topInsetPx;
     private int _bottomInsetPx;
     private float _sheetDragStartVal;
-    private bool _sheetCurrentlyRounded = true;
-    private bool _libCurrentlyRounded;
-    private GradientDrawable _sheetBgRounded = null!;
-    private GradientDrawable _sheetBgFlat = null!;
-    private GradientDrawable _libBgFlat = null!;
-    private GradientDrawable _libBgRounded = null!;
+    private GradientDrawable _sheetBackground = null!;
+    private GradientDrawable _libraryBackground = null!;
+    private LinearLayout _playerColumns = null!;
+    private ScrollView _playerScroll = null!;
+    private LinearLayout _playerDetails = null!;
+    private SpringFloat _coverScale = null!;
+    private FrameLayout _fpBtnPrev = null!;
+    private FrameLayout _fpBtnNext = null!;
+    private FrameLayout _miniNext = null!;
+    private FrameLayout _quickAction = null!;
+    private ImageView _quickIcon = null!;
+    private TextView _downloadBadge = null!;
+    private ValueAnimator? _searchAnimation;
+    private const string STATE_TAB = "tab";
+    private const string STATE_PLAYLIST = "playlist";
+    private const string STATE_SEARCH = "search";
+    private const string STATE_SETTINGS = "settings";
+    private const string STATE_PLAYER = "player";
+    private const string STATE_QUEUE = "queue";
+    private const string STATE_FILTER = "filter";
+    private const string STATE_SORT = "sort";
 
     private readonly Handler _uiHandler = new(Looper.MainLooper!);
     private Action? _hideToastAction;
@@ -173,9 +196,6 @@ public sealed class MainActivity : AppCompatActivity
         _svc = ExonApp.Services;
         _springs = new SpringDriver();
 
-        if (_svc.Playback.ActiveSection == MediaSection.LocalStorage)
-            _svc.Playback.SwitchSection(MediaSection.Navidrome);
-
         ConfigureEdgeToEdge();
         BuildObsidianLayout();
         OnBackPressedDispatcher.AddCallback(this, new MainBackPressedCallback(this));
@@ -185,7 +205,45 @@ public sealed class MainActivity : AppCompatActivity
         _svc.Playback.EnsureMediaSessionControllerConnected();
 
         _playbackProgressTick = OnPlaybackProgressTick;
+        if (savedInstanceState is not null)
+        {
+            _currentSubTab = (SubTab)savedInstanceState.GetInt(STATE_TAB);
+            _isSettingsTabActive = savedInstanceState.GetBoolean(STATE_SETTINGS);
+            _filterIndex = savedInstanceState.GetInt(STATE_FILTER);
+            _sort = (SortMode)savedInstanceState.GetInt(STATE_SORT);
+            if (savedInstanceState.GetString(STATE_PLAYLIST) is { } playlistId)
+            {
+                _openedPlaylist = _svc.Database.GetPlaylistDetail(playlistId)?.Summary;
+            }
+            if (savedInstanceState.GetString(STATE_SEARCH) is { } query)
+            {
+                _searchBox.Text = query;
+                ToggleSearchDrawer(true);
+            }
+            if (savedInstanceState.GetBoolean(STATE_PLAYER))
+            {
+                SetFullPlayerExpanded(true);
+                if (savedInstanceState.GetBoolean(STATE_QUEUE))
+                {
+                    ShowQueueOverlay(true);
+                }
+            }
+        }
+        _waveformView.SetWaveform(_svc.Playback.CurrentTrackProfile?.WaveformPeaks);
         RefreshAllUi(rebuildPages: true);
+    }
+
+    protected override void OnSaveInstanceState(Bundle outState)
+    {
+        base.OnSaveInstanceState(outState);
+        outState.PutInt(STATE_TAB, (int)_currentSubTab);
+        outState.PutInt(STATE_FILTER, _filterIndex);
+        outState.PutInt(STATE_SORT, (int)_sort);
+        outState.PutString(STATE_PLAYLIST, _openedPlaylist?.Id);
+        outState.PutString(STATE_SEARCH, _searchOpen ? _searchFilter : null);
+        outState.PutBoolean(STATE_SETTINGS, _isSettingsTabActive);
+        outState.PutBoolean(STATE_PLAYER, _isFullPlayerExpanded);
+        outState.PutBoolean(STATE_QUEUE, _queueOverlay.Visibility == ViewStates.Visible);
     }
 
     protected override void OnStart()
@@ -197,7 +255,7 @@ public sealed class MainActivity : AppCompatActivity
             && _currentSubTab == SubTab.YouTubeBrowser
             && !_isFullPlayerExpanded;
         _ytBrowserView.SetTabVisible(ytBrowserActive);
-        _waveformView.SetHostActive(_isFullPlayerExpanded);
+        _waveformView.SetHostActive(_isFullPlayerExpanded && _queueOverlay.Visibility != ViewStates.Visible);
         SchedulePlaybackProgressTick();
         _settingsView.RefreshState();
         _bottomNav.SetHasErrorsBadge(ExonLog.GetErrorCount() > 0);
@@ -233,23 +291,22 @@ public sealed class MainActivity : AppCompatActivity
                     try
                     {
                         string trackId = TrackDescriptor.MakeId(MediaSection.YouTube, videoId);
-                        var existing = _svc.Database.GetTracks(MediaSection.YouTube)
-                            .FirstOrDefault(t => t.Id == trackId && t.IsDownloadedLocally);
-                        if (existing is not null)
+                        TrackDescriptor? existing = _svc.Database.GetTrackById(trackId);
+                        if (System.IO.File.Exists(existing?.LocalFilePath))
                         {
-                            ExonLog.Info("YouTube", $"Фоновый переход из браузера в уже скачанный трек {videoId} на {posMs} мс");
+                            ExonLog.Info("YouTube", $"Handing off cached video {videoId} at {posMs} ms");
                             _svc.Playback.PlayOrAppendDownloadedYouTubeTrack(existing, handoffStartMs: posMs);
                             return;
                         }
 
                         _pendingBrowserHandoffVideoId = videoId;
                         _pendingBrowserHandoffPosMs = posMs;
-                        ExonLog.Info("YouTube", $"Автозагрузка аудио для фонового продолжения: {videoId} ({posMs} мс)");
-                        _svc.YouTubeDownloads.Enqueue(url, YouTubeDownloadQuality.AudioOnlyOpus);
+                        ExonLog.Info("YouTube", $"Queueing background audio for {videoId} at {posMs} ms");
+                        _svc.YouTubeDownloads.Enqueue(url, YouTubeDownloadQuality.AudioOnlyOpus, _ytBrowserView.CurrentVideoTitle, updateQuality: false);
                     }
                     catch (Exception ex)
                     {
-                        ExonLog.Warn("YouTube", $"Фоновый handoff из браузера не запущен: {ex.Message}");
+                        ExonLog.Warn("YouTube", $"Background browser handoff failed: {ex.Message}");
                     }
                 });
             });
@@ -284,6 +341,10 @@ public sealed class MainActivity : AppCompatActivity
 
     protected override void OnDestroy()
     {
+        _listRequest?.Cancel();
+        _listRequest?.Dispose();
+        _uiHandler.RemoveCallbacksAndMessages(null);
+        _searchAnimation?.Cancel();
         _svc.Playback.FlushPersistState();
         _svc.Playback.StateChanged -= OnPlaybackStateChanged;
         _svc.Playback.FavoriteChanged -= OnPlaybackFavoriteChanged;
@@ -374,13 +435,7 @@ public sealed class MainActivity : AppCompatActivity
     private void ConfigureEdgeToEdge()
     {
         if (Window is null) return;
-        WindowCompat.SetDecorFitsSystemWindows(Window, false);
-        if (!OperatingSystem.IsAndroidVersionAtLeast(35))
-        {
-            Window.SetStatusBarColor(Color.Transparent);
-            Window.SetNavigationBarColor(Color.Transparent);
-        }
-
+        AndroidX.Activity.EdgeToEdge.Enable(this);
         var controller = WindowCompat.GetInsetsController(Window, Window.DecorView);
         if (controller is not null)
         {
@@ -403,7 +458,7 @@ public sealed class MainActivity : AppCompatActivity
     private void ApplySafeAreaPaddings()
     {
         // Top header strictly below camera punch-hole + status bar (+10dp breathing room)
-        _topHeader.SetPadding(Dp(16), _topInsetPx + Dp(10), Dp(16), Dp(8));
+        _topHeader.SetPadding(Dp(16), _topInsetPx + Dp(6), Dp(11), Dp(6));
 
         // Bottom dock clears gesture navigation bar cleanly
         _bottomDock.SetPadding(Dp(10), Dp(8), Dp(10), _bottomInsetPx + Dp(8));
@@ -417,7 +472,7 @@ public sealed class MainActivity : AppCompatActivity
         _settingsView.SetPadding(0, 0, 0, listBottomPad);
 
         // Full Player top bar clears camera cutout and bottom strip clears gesture bar
-        _fullPlayerContent.SetPadding(Dp(20), _topInsetPx + Dp(8), Dp(20), _bottomInsetPx + Dp(16));
+        _fullPlayerContent.SetPadding(Dp(14), _topInsetPx + Dp(4), Dp(14), _bottomInsetPx + Dp(6));
         _queueOverlay.ApplySafeAreaPadding(_topInsetPx, _bottomInsetPx);
 
         // Toast pill floats cleanly above mini-player
@@ -436,17 +491,15 @@ public sealed class MainActivity : AppCompatActivity
         _sheetSpring = _springs.Create(0f, stiffness: 310f, damping: 28f, ApplySheetProgress);
         _miniSwipeSpring = _springs.Create(0f, stiffness: 360f, damping: 30f, ApplyMiniSwipeVisual);
 
-        _sheetBgRounded = ObsidianColors.TopRoundedRect(Color.ParseColor("#070B11"), Dp(26));
-        _sheetBgFlat = ObsidianColors.TopRoundedRect(Color.ParseColor("#070B11"), 0f);
-        _libBgFlat = ObsidianColors.RoundedRect(ObsidianColors.BgCanvas, 0f);
-        _libBgRounded = ObsidianColors.RoundedRect(ObsidianColors.BgCanvas, Dp(18));
+        _sheetBackground = ObsidianColors.RoundedRect(ObsidianColors.Panel, Dp(26));
+        _libraryBackground = ObsidianColors.RoundedRect(ObsidianColors.BgCanvas, 0f);
 
         // ════════════════════════════════════════════════════════════════════
         // LAYER 1: OBSIDIAN LIBRARY SHELL
         // ════════════════════════════════════════════════════════════════════
         _libraryShell = new FrameLayout(this)
         {
-            Background = _libBgFlat,
+            Background = _libraryBackground,
             ClipToOutline = true
         };
 
@@ -465,11 +518,12 @@ public sealed class MainActivity : AppCompatActivity
 
         _hdrKicker = new TextView(this)
         {
-            Text = "DIRECT PLAY · OPENSUBSONIC",
+            Text = "МУЗЫКА · OPENSUBSONIC",
             TextSize = 10f,
             Typeface = Typeface.DefaultBold
         };
         _hdrKicker.SetSingleLine(true);
+        _hdrKicker.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _hdrKicker.SetTextColor(ObsidianColors.AccentNavidrome);
 
         kickerRow.AddView(_hdrKickerDot, new LinearLayout.LayoutParams(Dp(6), Dp(6)) { RightMargin = Dp(6) });
@@ -492,10 +546,44 @@ public sealed class MainActivity : AppCompatActivity
             Resource.Drawable.ic_search,
             visualSizeDp: 38,
             iconSizeDp: 17,
-            contentDescription: "Поиск");
+            contentDescription: GetString(Resource.String.open_search));
         _btnSearch.Click += (_, _) => ToggleSearchDrawer(!_searchOpen);
 
         _topHeader.AddView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        _downloadBadge = MakePillButton("Загрузки", "Очередь загрузок");
+        _downloadBadge.Click += (_, _) =>
+        {
+            if (_currentSubTab != SubTab.Library)
+            {
+                _tabPager.AnimateToPage(0);
+                _downloadsExpanded = true;
+            }
+            else
+            {
+                _downloadsExpanded = !_downloadsExpanded;
+            }
+            RefreshYouTubeDownloadQueueUi();
+        };
+        _topHeader.AddView(_downloadBadge);
+        int actionSize;
+        (_quickAction, _quickIcon, actionSize) = ObsidianUiFactory.CreateCircleIconButton(this, Resource.Drawable.ic_refresh, 38, 18);
+        _quickAction.Click += async (_, _) =>
+        {
+            if (_isSettingsTabActive)
+            {
+                await _svc.AppUpdates.CheckAsync(automatic: false, CancellationToken.None);
+                ShowToast(_svc.AppUpdates.State.Status);
+            }
+            else if (_svc.Playback.ActiveSection == MediaSection.YouTube)
+            {
+                ShowPasteYouTubeUrlDialog();
+            }
+            else
+            {
+                TriggerNavidromeSyncFromSettings();
+            }
+        };
+        _topHeader.AddView(_quickAction, new LinearLayout.LayoutParams(actionSize, actionSize));
         _topHeader.AddView(_btnSearch, new LinearLayout.LayoutParams(searchTouchPx, searchTouchPx));
         mainCol.AddView(_topHeader, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
@@ -529,11 +617,15 @@ public sealed class MainActivity : AppCompatActivity
         _searchBox.TextChanged += (_, e) =>
         {
             _searchFilter = e.Text?.ToString() ?? string.Empty;
-            RefreshListContent();
+            RefreshListContent(debounce: true);
         };
 
         _searchDrawer.AddView(sIcon, new LinearLayout.LayoutParams(Dp(16), Dp(16)) { RightMargin = Dp(8) });
         _searchDrawer.AddView(_searchBox, new LinearLayout.LayoutParams(0, Dp(36), 1f));
+        (FrameLayout clear, _, int clearSize) = ObsidianUiFactory.CreateCircleIconButton(this, Resource.Drawable.ic_close,
+            30, 16, contentDescription: GetString(Resource.String.clear_search));
+        clear.Click += (_, _) => _searchBox.Text = string.Empty;
+        _searchDrawer.AddView(clear, new LinearLayout.LayoutParams(clearSize, clearSize));
         mainCol.AddView(_searchDrawer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
         {
             LeftMargin = Dp(16),
@@ -560,8 +652,10 @@ public sealed class MainActivity : AppCompatActivity
         _tabPager.PageScrolled += OnPagerScrolled;
         _tabPager.PageSettled += OnPagerSettled;
         _tabPager.EdgeSectionShiftRequested += ShiftSection;
-        _tabPager.ShouldYieldHorizontalToChild = _ =>
-            _svc.Playback.ActiveSection == MediaSection.YouTube && _currentSubTab == SubTab.YouTubeBrowser;
+        _tabPager.ShouldYieldHorizontalToChild = ev =>
+            _currentSubTab == SubTab.YouTubeBrowser ||
+            IsTouchInsideView(_filterStrip, ev) && _currentSubTab == SubTab.Library ||
+            IsSwipeableRow(ev);
 
         BuildPagerPages();
 
@@ -592,6 +686,17 @@ public sealed class MainActivity : AppCompatActivity
         _settingsView.UpdateYtDlpClicked += TriggerYtDlpSelfUpdate;
         _settingsView.UpdateApplicationClicked += async () => await _svc.AppUpdates.HandleActionAsync(System.Threading.CancellationToken.None);
         _settingsView.SpeedPickerClicked += ShowPlaybackSpeedDialog;
+        _settingsView.YouTubeAccountClicked += signedIn =>
+        {
+            if (signedIn)
+            {
+                _ytBrowserView.SignOut(_settingsView.RefreshState);
+                return;
+            }
+            OpenSectionOrSettingsTab(ObsidianBottomNavBar.TabYouTube);
+            _tabPager.AnimateToPage((int)SubTab.YouTubeBrowser);
+            _ytBrowserView.SignIn();
+        };
         _settingsView.ToastRequested += ShowToast;
         mainCol.AddView(_settingsView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
@@ -639,23 +744,22 @@ public sealed class MainActivity : AppCompatActivity
     {
         // Page 0: All Tracks / Downloaded (+ live YouTube Download Queue card above list)
         _page0Container = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        _ytDownloadQueueCard = new LinearLayout(this)
-        {
-            Orientation = Orientation.Vertical,
-            Visibility = ViewStates.Gone
-        };
+        BuildFilters();
+        _ytDownloadQueueCard = new LinearLayout(this) { Orientation = Orientation.Vertical };
         _ytDownloadQueueCard.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
         _ytDownloadQueueCard.Background = ObsidianColors.RoundedRect(
             ObsidianColors.BgSurface,
             Dp(14),
             ObsidianColors.WithAlpha(ObsidianColors.AccentYouTube, 95),
             Math.Max(1, Dp(1)));
-        _page0Container.AddView(_ytDownloadQueueCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
+        _ytDownloadQueueCard.LayoutTransition = new LayoutTransition();
+        _downloadsScroll = new ScrollView(this) { Visibility = ViewStates.Gone };
+        _downloadsScroll.AddView(_ytDownloadQueueCard);
+        _page0Container.AddView(_downloadsScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(100))
         {
             LeftMargin = Dp(14),
             RightMargin = Dp(14),
-            TopMargin = Dp(2),
-            BottomMargin = Dp(8)
+            BottomMargin = Dp(4)
         });
 
         (_page0Refresh, _page0Recycler, _page0Adapter) = CreateTrackListPage(includeHeroCard: true);
@@ -669,7 +773,7 @@ public sealed class MainActivity : AppCompatActivity
 
         _playlistToolbar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         _playlistToolbar.SetGravity(GravityFlags.CenterVertical);
-        _playlistToolbar.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+        _playlistToolbar.SetPadding(Dp(8), 0, Dp(8), 0);
         _playlistToolbar.Background = ObsidianColors.RoundedRect(
             ObsidianColors.BgChip,
             Dp(14),
@@ -688,10 +792,12 @@ public sealed class MainActivity : AppCompatActivity
         var plTextCol = new LinearLayout(this) { Orientation = Orientation.Vertical };
         _playlistToolbarTitle = new TextView(this) { TextSize = 13.5f, Typeface = Typeface.DefaultBold };
         _playlistToolbarTitle.SetSingleLine(true);
+        _playlistToolbarTitle.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _playlistToolbarTitle.SetTextColor(ObsidianColors.TextPrimary);
 
         _playlistToolbarSub = new TextView(this) { TextSize = 11f };
         _playlistToolbarSub.SetSingleLine(true);
+        _playlistToolbarSub.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _playlistToolbarSub.SetTextColor(ObsidianColors.TextMuted);
 
         plTextCol.AddView(_playlistToolbarTitle);
@@ -711,27 +817,15 @@ public sealed class MainActivity : AppCompatActivity
             BottomMargin = Dp(6)
         });
 
-        _page2Recycler = new RecyclerView(this);
-        _page2Recycler.SetClipToPadding(false);
-        _page2Recycler.SetLayoutManager(new LinearLayoutManager(this));
-        _page2Adapter = new TrackListAdapter(
-            this,
-            _svc,
-            includeHeroCard: false,
-            onHeroClicked: OnPrimarySectionActionClicked,
-            onTrackClicked: OnTrackRowClicked,
-            onTrackFavClicked: tr => _ = _svc.Playback.ToggleFavoriteForTrackAsync(tr),
-            onTrackLongClicked: ShowTrackContextMenu,
-            onPlaylistClicked: pl => { _openedPlaylist = pl; RefreshListContent(); },
-            onPlaylistLongClicked: ShowPlaylistContextMenu);
-        _page2Recycler.SetAdapter(_page2Adapter);
-        _page2Container.AddView(_page2Recycler, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
+        SwipeRefreshLayout playlistRefresh;
+        (playlistRefresh, _page2Recycler, _page2Adapter) = CreateTrackListPage(includeHeroCard: false);
+        _page2Container.AddView(playlistRefresh, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
         // Page 3: Embedded YouTube Browser (only attached when in YouTube section)
         _ytBrowserView = new YouTubeEmbeddedBrowserView(this, (url, quality) =>
         {
-            EnqueueYouTubeDownload(url, quality);
-        });
+            EnqueueYouTubeDownload(url, quality, _ytBrowserView.CurrentVideoTitle);
+        }, _svc.Database, track => OnTrackRowClicked(new[] { track }, 0));
     }
 
     private (SwipeRefreshLayout Refresh, RecyclerView Recycler, TrackListAdapter Adapter) CreateTrackListPage(bool includeHeroCard)
@@ -739,8 +833,7 @@ public sealed class MainActivity : AppCompatActivity
         var swipeRefresh = new SwipeRefreshLayout(this);
         swipeRefresh.SetColorSchemeColors(
             ObsidianColors.AccentNavidrome.ToArgb(),
-            ObsidianColors.AccentYouTube.ToArgb(),
-            ObsidianColors.AccentLocal.ToArgb());
+            ObsidianColors.AccentYouTube.ToArgb());
         swipeRefresh.SetProgressBackgroundColorSchemeColor(ObsidianColors.BgElevated.ToArgb());
         swipeRefresh.Refresh += async (_, _) =>
         {
@@ -762,6 +855,9 @@ public sealed class MainActivity : AppCompatActivity
             onPlaylistClicked: pl => { _openedPlaylist = pl; RefreshListContent(); },
             onPlaylistLongClicked: ShowPlaylistContextMenu);
         rv.SetAdapter(adapter);
+        rv.SetItemAnimator(new DefaultItemAnimator());
+        new ItemTouchHelper(new TrackSwipeCallback(this, adapter, TriggerForceSingleTrackDownload))
+            .AttachToRecyclerView(rv);
 
         swipeRefresh.AddView(rv, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         return (swipeRefresh, rv, adapter);
@@ -775,7 +871,7 @@ public sealed class MainActivity : AppCompatActivity
             new[]
             {
                 Color.Transparent.ToArgb(),
-                Color.ParseColor("#E606090E").ToArgb(),
+                ObsidianColors.ScrimDark.ToArgb(),
                 ObsidianColors.BgCanvas.ToArgb()
             });
         _bottomDock.Background = dockBg;
@@ -800,7 +896,7 @@ public sealed class MainActivity : AppCompatActivity
 
         _miniSwipeInner = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         _miniSwipeInner.SetGravity(GravityFlags.CenterVertical);
-        _miniSwipeInner.SetPadding(Dp(10), Dp(8), Dp(10), Dp(10));
+        _miniSwipeInner.SetPadding(Dp(10), Dp(4), Dp(4), Dp(5));
 
         _miniCoverImage = new ImageView(this)
         {
@@ -810,12 +906,14 @@ public sealed class MainActivity : AppCompatActivity
         _miniCoverImage.SetScaleType(ImageView.ScaleType.CenterCrop);
 
         var miniTextCol = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        _miniTitle = new TextView(this) { Text = "Очередь пуста", TextSize = 13.5f, Typeface = Typeface.DefaultBold };
+        _miniTitle = new TextView(this) { Text = GetString(Resource.String.empty_queue), TextSize = 13.5f, Typeface = Typeface.DefaultBold };
         _miniTitle.SetSingleLine(true);
+        _miniTitle.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _miniTitle.SetTextColor(ObsidianColors.TextPrimary);
 
-        _miniSubtitle = new TextView(this) { Text = "Свайп вверх — плеер · ←/→ смена трека", TextSize = 11f };
+        _miniSubtitle = new TextView(this) { Text = GetString(Resource.String.mini_hint), TextSize = 11f };
         _miniSubtitle.SetSingleLine(true);
+        _miniSubtitle.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _miniSubtitle.SetTextColor(ObsidianColors.TextMuted);
 
         miniTextCol.AddView(_miniTitle);
@@ -835,14 +933,20 @@ public sealed class MainActivity : AppCompatActivity
         _miniSwipeInner.AddView(_miniCoverImage, new LinearLayout.LayoutParams(Dp(42), Dp(42)) { RightMargin = Dp(10) });
         _miniSwipeInner.AddView(miniTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(4) });
         _miniSwipeInner.AddView(_miniPlayBtn, new LinearLayout.LayoutParams(miniPlayTouchPx, miniPlayTouchPx));
+        int nextSize;
+        (_miniNext, _, nextSize) = ObsidianUiFactory.CreateCircleIconButton(this, Resource.Drawable.ic_skip_next,
+            36, 18, contentDescription: GetString(Resource.String.next_track));
+        _miniNext.Click += (_, _) => _svc.Playback.SkipNext();
+        ObsidianUiFactory.AttachSpringPress(_miniPlayBtn);
+        _miniSwipeInner.AddView(_miniNext, new LinearLayout.LayoutParams(nextSize, nextSize));
         _miniPlayerCard.AddView(_miniSwipeInner, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         // Razor-thin 2.5dp live progress track along bottom of mini-player
         var progTrack = new FrameLayout(this);
-        progTrack.SetBackgroundColor(Color.ParseColor("#1AFFFFFF"));
-        _miniProgressFill = new View(this);
+        progTrack.SetBackgroundColor(ObsidianColors.TintLight);
+        _miniProgressFill = new View(this) { PivotX = 0f, ScaleX = 0f };
         _miniProgressFill.SetBackgroundColor(ObsidianColors.AccentNavidrome);
-        progTrack.AddView(_miniProgressFill, new FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent));
+        progTrack.AddView(_miniProgressFill, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         _miniPlayerCard.AddView(progTrack, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2.5f), GravityFlags.Bottom)
         {
             LeftMargin = Dp(10),
@@ -868,7 +972,7 @@ public sealed class MainActivity : AppCompatActivity
     {
         _fullPlayerSheet = new FullPlayerSheetContainer(this)
         {
-            Background = _sheetBgRounded,
+            Background = _sheetBackground,
             ClipToOutline = true,
             Visibility = ViewStates.Invisible,
             Clickable = true,
@@ -876,6 +980,7 @@ public sealed class MainActivity : AppCompatActivity
         };
         _fullPlayerSheet.ShouldIgnoreTouch = ev =>
             _queueOverlay.Visibility == ViewStates.Visible ||
+            ((_playerScroll.CanScrollVertically(-1) || _playerScroll.CanScrollVertically(1)) && IsTouchInsideView(_playerScroll, ev)) ||
             IsTouchInsideView(_waveformView, ev) ||
             IsTouchInsideView(_artworkCarousel, ev);
         _fullPlayerSheet.DragStarted = () =>
@@ -895,9 +1000,12 @@ public sealed class MainActivity : AppCompatActivity
 
         _fullPlayerContent = new LinearLayout(this) { Orientation = Orientation.Vertical };
 
+        _fullPlayerContent.SetClipChildren(false);
+        _fullPlayerContent.SetClipToPadding(false);
+
         // 1. Top Drag Handle + Collapse + Section + Speed
         _fpTopBarDragZone = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        var handle = new View(this) { Background = ObsidianColors.RoundedRect(Color.ParseColor("#44FFFFFF"), Dp(2)) };
+        var handle = new View(this) { Background = ObsidianColors.RoundedRect(ObsidianColors.TintStrong, Dp(2)) };
         _fpTopBarDragZone.AddView(handle, new LinearLayout.LayoutParams(Dp(38), Dp(4))
         {
             Gravity = GravityFlags.CenterHorizontal,
@@ -917,27 +1025,62 @@ public sealed class MainActivity : AppCompatActivity
 
         var sourceCol = new LinearLayout(this) { Orientation = Orientation.Vertical };
         sourceCol.SetGravity(GravityFlags.CenterHorizontal);
-        var lblPlayFrom = new TextView(this) { Text = "ИГРАЕТ ИЗ РАЗДЕЛА", TextSize = 9.5f, Typeface = Typeface.DefaultBold, Gravity = GravityFlags.Center };
+        var lblPlayFrom = new TextView(this) { Text = GetString(Resource.String.play_from), TextSize = 9.5f, Typeface = Typeface.DefaultBold, Gravity = GravityFlags.Center };
         lblPlayFrom.SetTextColor(ObsidianColors.TextMuted);
         _fpSectionLabel = new TextView(this) { Text = "Navidrome", TextSize = 12.5f, Typeface = Typeface.DefaultBold, Gravity = GravityFlags.Center };
         _fpSectionLabel.SetTextColor(ObsidianColors.TextPrimary);
         sourceCol.AddView(lblPlayFrom);
         sourceCol.AddView(_fpSectionLabel);
 
-        _fpBtnSpeed = MakePillButton("1.0x", "Скорость воспроизведения");
+        _fpBtnSpeed = MakePillButton("1.0x", GetString(Resource.String.speed));
         _fpBtnSpeed.Click += (_, _) => ShowPlaybackSpeedDialog();
 
         topRow.AddView(btnCollapse, new LinearLayout.LayoutParams(collapseTouchPx, collapseTouchPx));
         topRow.AddView(sourceCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
         topRow.AddView(_fpBtnSpeed, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(6) });
+        (FrameLayout timer, _, int timerSize) = ObsidianUiFactory.CreateCircleIconButton(this,
+            Resource.Drawable.ic_sleep_timer, 36, 18, contentDescription: GetString(Resource.String.sleep_timer));
+        timer.Click += (_, _) =>
+        {
+            int[] minutes = [15, 30, 45, 60];
+            string[] labels = [.. minutes.Select(m => $"{m} мин"), "До конца трека", "Выключить"];
+            ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.sleep_timer), labels, index =>
+            {
+                TimeSpan? delay = index < minutes.Length ? TimeSpan.FromMinutes(minutes[index])
+                    : index == minutes.Length ? TimeSpan.Zero : null;
+                _svc.Playback.SetSleepTimer(delay);
+                ShowToast($"Таймер сна · {labels[index]}");
+            });
+        };
+        topRow.AddView(timer, new LinearLayout.LayoutParams(timerSize, timerSize));
+        (FrameLayout menu, _, int menuSize) = ObsidianUiFactory.CreateCircleIconButton(this,
+            Resource.Drawable.ic_more, 36, 20, contentDescription: "Действия с треком");
+        menu.Click += (_, _) =>
+        {
+            if (_svc.Playback.CurrentTrack is { } track)
+            {
+                ShowTrackContextMenu(track);
+            }
+        };
+        topRow.AddView(menu, new LinearLayout.LayoutParams(menuSize, menuSize));
         _fpTopBarDragZone.AddView(topRow);
 
         _fullPlayerContent.AddView(_fpTopBarDragZone, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
+        _playerColumns = new LinearLayout(this);
+        _playerColumns.SetClipChildren(false);
+        _playerColumns.SetClipToPadding(false);
+        _fullPlayerContent.AddView(_playerColumns, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
+        _playerScroll = new ScrollView(this) { VerticalScrollBarEnabled = false };
+        _playerDetails = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        _playerDetails.SetClipChildren(false);
+        _playerScroll.AddView(_playerDetails);
+        _coverScale = _springs.Create(1f, onChanged: value => ScaleCover(value, _sheetSpring.Value));
+
         // 2. Swipeable artwork carousel
         _artworkCarousel = new ArtworkCarouselView(this, _springs);
         _artworkCarousel.CanSwipeNext = () => _svc.Playback.CanSkipNext();
-        _artworkCarousel.CanSwipePrevious = () => _svc.Playback.WillSkipPreviousChangeTrack();
+        _artworkCarousel.CanSwipePrevious = () => _svc.Playback.CanSkipPrevious();
         _artworkCarousel.SwipeNextRequested += () => _svc.Playback.SkipNext();
         _artworkCarousel.SwipePreviousRequested += () => _svc.Playback.SkipPrevious();
         _artworkCarousel.DoubleTapRequested += () =>
@@ -970,23 +1113,23 @@ public sealed class MainActivity : AppCompatActivity
         };
         _artworkCarousel.VerticalDragEnded = FinishSheetDragWithVelocity;
 
-        _fullPlayerContent.AddView(_artworkCarousel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f)
-        {
-            TopMargin = Dp(8),
-            BottomMargin = Dp(8)
-        });
+        _playerColumns.AddView(_artworkCarousel);
+        _playerColumns.AddView(_playerScroll);
+        ApplyPlayerOrientation();
 
         // 3. Metadata Row + Favorite Heart + Telemetry Pills
         var metaRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         metaRow.SetGravity(GravityFlags.CenterVertical);
 
         var metaCol = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        _fpTitle = new TextView(this) { Text = "Ничего не играет", TextSize = 19.5f, Typeface = Typeface.DefaultBold };
+        _fpTitle = new TextView(this) { Text = GetString(Resource.String.empty_player), TextSize = 19.5f, Typeface = Typeface.DefaultBold };
+        _fpTitle.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _fpTitle.SetTextColor(ObsidianColors.TextPrimary);
         _fpTitle.SetMaxLines(2);
 
         _fpArtist = new TextView(this) { TextSize = 13.5f };
         _fpArtist.SetSingleLine(true);
+        _fpArtist.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         _fpArtist.SetTextColor(ObsidianColors.TextMuted);
 
         metaCol.AddView(_fpTitle);
@@ -1003,11 +1146,13 @@ public sealed class MainActivity : AppCompatActivity
 
         metaRow.AddView(metaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(6) });
         metaRow.AddView(_fpBtnFav, new LinearLayout.LayoutParams(favTouchPx, favTouchPx));
-        _fullPlayerContent.AddView(metaRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        _playerDetails.AddView(metaRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         _fpBadgesRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         _fpBadgesRow.SetPadding(0, Dp(8), 0, Dp(6));
-        _fullPlayerContent.AddView(_fpBadgesRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        HorizontalScrollView badges = new(this) { HorizontalScrollBarEnabled = false };
+        badges.AddView(_fpBadgesRow);
+        _playerDetails.AddView(badges, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         // 4. 160-bar Loudness Waveform + Floating Scrub Time Bubble
         _waveformHost = new FrameLayout(this);
@@ -1023,7 +1168,14 @@ public sealed class MainActivity : AppCompatActivity
                 string t = FormatDuration(TimeSpan.FromMilliseconds(previewMs));
                 _lblTimeCurrent.Text = t;
                 _scrubBubble.Text = t;
-                _scrubBubble.Visibility = ViewStates.Visible;
+                if (_scrubBubble.Visibility != ViewStates.Visible)
+                {
+                    _scrubBubble.Visibility = ViewStates.Visible;
+                    _scrubBubble.Alpha = 0f;
+                    _scrubBubble.ScaleX = _scrubBubble.ScaleY = 0.75f;
+                    _scrubBubble.Animate()!.Alpha(1f).ScaleX(1f).ScaleY(1f)
+                        .SetInterpolator(new OvershootInterpolator()).SetDuration(120).Start();
+                }
                 int bubbleW = _scrubBubble.Width;
                 if (bubbleW <= 0)
                 {
@@ -1053,7 +1205,7 @@ public sealed class MainActivity : AppCompatActivity
 
         _waveformHost.AddView(_waveformView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(68)) { TopMargin = Dp(24) });
         _waveformHost.AddView(_scrubBubble, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent, GravityFlags.Top | GravityFlags.Start));
-        _fullPlayerContent.AddView(_waveformHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(92)));
+        _playerDetails.AddView(_waveformHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(92)));
 
         var timeRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         _lblTimeCurrent = new TextView(this) { Text = "0:00", TextSize = 11.5f };
@@ -1062,9 +1214,9 @@ public sealed class MainActivity : AppCompatActivity
         _lblTimeTotal.SetTextColor(ObsidianColors.TextMuted);
         timeRow.AddView(_lblTimeCurrent, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
         timeRow.AddView(_lblTimeTotal, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
-        _fullPlayerContent.AddView(timeRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
+        _playerDetails.AddView(timeRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
 
-        // 5. Transport Row: [✨ Smart] [⏮] [▶/⏸ Big White Circle] [⏭] [🔁 Repeat]
+        // 5. Transport Row: [Smart] [⏮] [▶/⏸ Big White Circle] [⏭] [🔁 Repeat]
         var transportRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         transportRow.SetGravity(GravityFlags.CenterVertical);
 
@@ -1072,23 +1224,18 @@ public sealed class MainActivity : AppCompatActivity
         _fpBtnSmart.Click += (_, _) =>
         {
             _svc.Playback.ToggleSmartOrder();
-            ShowToast(_svc.Playback.IsSmartOrderEnabled ? "✨ Умная очередь включена" : "Обычный порядок очереди");
+            ShowToast(_svc.Playback.IsSmartOrderEnabled ? "Умная очередь включена" : "Обычный порядок очереди");
         };
 
-        var (btnPrev, _) = MakeFlatTransportBtn(Resource.Drawable.ic_skip_prev, Dp(24), "Предыдущий трек");
-        btnPrev.Click += (_, _) =>
-        {
-            if (_svc.Playback.WillSkipPreviousChangeTrack())
-                _artworkCarousel.AnimateTrackTransition(-1);
-            _svc.Playback.SkipPrevious();
-        };
+        (_fpBtnPrev, _) = MakeFlatTransportBtn(Resource.Drawable.ic_skip_prev, Dp(24), GetString(Resource.String.previous_track));
+        _fpBtnPrev.Click += (_, _) => _svc.Playback.SkipPrevious();
 
         _fpBtnPlay = new FrameLayout(this)
         {
             Clickable = true,
             Focusable = true,
             ContentDescription = "Воспроизвести или поставить на паузу",
-            Background = ObsidianUiFactory.WithRipple(ObsidianColors.Circle(Color.White), Color.ParseColor("#33000000")),
+            Background = ObsidianUiFactory.WithRipple(ObsidianColors.Circle(Color.White), ObsidianColors.Shadow),
             Elevation = Dp(8)
         };
         _fpPlayIcon = new ImageView(this) { ImportantForAccessibility = ImportantForAccessibility.No };
@@ -1097,13 +1244,8 @@ public sealed class MainActivity : AppCompatActivity
         _fpBtnPlay.AddView(_fpPlayIcon, new FrameLayout.LayoutParams(Dp(24), Dp(24), GravityFlags.Center));
         _fpBtnPlay.Click += (_, _) => _svc.Playback.TogglePlayPause();
 
-        var (btnNext, _) = MakeFlatTransportBtn(Resource.Drawable.ic_skip_next, Dp(24), "Следующий трек");
-        btnNext.Click += (_, _) =>
-        {
-            if (_svc.Playback.CanSkipNext())
-                _artworkCarousel.AnimateTrackTransition(+1);
-            _svc.Playback.SkipNext();
-        };
+        (_fpBtnNext, _) = MakeFlatTransportBtn(Resource.Drawable.ic_skip_next, Dp(24), GetString(Resource.String.next_track));
+        _fpBtnNext.Click += (_, _) => _svc.Playback.SkipNext();
 
         (_fpBtnRepeat, _fpRepeatIcon) = MakeFlatTransportBtn(Resource.Drawable.ic_repeat, Dp(20), "Режим повтора");
         _fpBtnRepeat.Click += (_, _) =>
@@ -1120,31 +1262,31 @@ public sealed class MainActivity : AppCompatActivity
 
         transportRow.AddView(_fpBtnSmart, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
         transportRow.AddView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        transportRow.AddView(btnPrev, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
+        transportRow.AddView(_fpBtnPrev, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
         transportRow.AddView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
         transportRow.AddView(_fpBtnPlay, new LinearLayout.LayoutParams(Dp(62), Dp(62)));
         transportRow.AddView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        transportRow.AddView(btnNext, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
+        transportRow.AddView(_fpBtnNext, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
         transportRow.AddView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
         transportRow.AddView(_fpBtnRepeat, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
-        _fullPlayerContent.AddView(transportRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
+        _playerDetails.AddView(transportRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(8) });
 
         // 6. Footer Utility Strip (Offline Download | ReplayGain | Video/Audio | Queue)
         var divider = new View(this);
-        divider.SetBackgroundColor(Color.ParseColor("#14FFFFFF"));
-        _fullPlayerContent.AddView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Math.Max(1, Dp(1))) { BottomMargin = Dp(4) });
+        divider.SetBackgroundColor(ObsidianColors.TintSoft);
+        _playerDetails.AddView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Math.Max(1, Dp(1))) { BottomMargin = Dp(4) });
 
         var footerRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         footerRow.SetGravity(GravityFlags.CenterVertical);
 
-        _fpBtnDownload = MakePillButton("⬇ Скачать", "Скачать трек офлайн");
+        _fpBtnDownload = MakePillButton("Скачать", "Скачать трек офлайн");
         _fpBtnDownload.Click += (_, _) =>
         {
             if (_svc.Playback.CurrentTrack is { } cur)
                 TriggerForceSingleTrackDownload(cur);
         };
 
-        _fpBtnRg = MakePillButton("RG ON", "Переключить ReplayGain");
+        _fpBtnRg = MakePillButton("RG вкл", "Переключить ReplayGain");
         _fpBtnRg.Click += (_, _) =>
         {
             _svc.Playback.IsReplayGainEnabled = !_svc.Playback.IsReplayGainEnabled;
@@ -1155,7 +1297,7 @@ public sealed class MainActivity : AppCompatActivity
         _fpBtnVideo.Visibility = ViewStates.Gone;
         _fpBtnVideo.Click += (_, _) => OpenVideoPlayer();
 
-        _fpBtnQueue = MakePillButton("Очередь", "Открыть очередь воспроизведения");
+        _fpBtnQueue = MakePillButton(GetString(Resource.String.queue), "Открыть очередь воспроизведения");
         _fpBtnQueue.Click += (_, _) => ShowQueueOverlay(true);
 
         footerRow.AddView(_fpBtnDownload, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(6) });
@@ -1163,7 +1305,9 @@ public sealed class MainActivity : AppCompatActivity
         footerRow.AddView(_fpBtnVideo, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(6) });
         footerRow.AddView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
         footerRow.AddView(_fpBtnQueue, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)));
-        _fullPlayerContent.AddView(footerRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        HorizontalScrollView footer = new(this) { HorizontalScrollBarEnabled = false, FillViewport = true };
+        footer.AddView(footerRow);
+        _playerDetails.AddView(footer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         _fullPlayerSheet.AddView(_fullPlayerContent, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
@@ -1173,6 +1317,9 @@ public sealed class MainActivity : AppCompatActivity
             Visibility = ViewStates.Gone,
             Alpha = 0f
         };
+        ObsidianUiFactory.AttachSpringPress(_fpBtnPlay);
+        ObsidianUiFactory.AttachSpringPress(_fpBtnFav, pulse: true);
+        _queueOverlay.MoveRequested += _svc.Playback.MoveQueueItem;
         _queueOverlay.CloseRequested += () => ShowQueueOverlay(false);
         _queueOverlay.AddTrackRequested += ShowAddTrackToQueueDialog;
         _queueOverlay.QueueItemClicked += pos =>
@@ -1194,6 +1341,30 @@ public sealed class MainActivity : AppCompatActivity
     }
 
     // ── 1:1 Interactive Sheet & Mini-Player Touch Controllers (Screen-Space RawX/RawY) ──
+    public override void OnConfigurationChanged(global::Android.Content.Res.Configuration newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        ApplyPlayerOrientation();
+        ViewCompat.RequestApplyInsets(_rootFrame);
+        _rootFrame.Post(() => ApplySheetProgress(_sheetSpring.Value));
+    }
+
+    private void ApplyPlayerOrientation()
+    {
+        bool wide = Resources?.Configuration?.Orientation == global::Android.Content.Res.Orientation.Landscape;
+        _playerColumns.Orientation = wide ? Orientation.Horizontal : Orientation.Vertical;
+        int fill = ViewGroup.LayoutParams.MatchParent;
+        _artworkCarousel.LayoutParameters = wide ? new LinearLayout.LayoutParams(0, fill, 0.9f) { RightMargin = Dp(12) }
+            : new LinearLayout.LayoutParams(fill, 0, 1f);
+        _playerScroll.LayoutParameters = wide ? new LinearLayout.LayoutParams(0, fill, 1f)
+            : new LinearLayout.LayoutParams(fill, ViewGroup.LayoutParams.WrapContent);
+    }
+
+    private void ScaleCover(float scale, float progress)
+    {
+        _artworkCarousel.ScaleX = _artworkCarousel.ScaleY = scale * (0.88f + 0.12f * progress);
+    }
+
     private void AttachMiniPlayerInteractiveTouch(View miniCard)
     {
         int touchSlop = ViewConfiguration.Get(this)?.ScaledTouchSlop ?? Dp(8);
@@ -1216,6 +1387,7 @@ public sealed class MainActivity : AppCompatActivity
             switch (ev.ActionMasked)
             {
                 case MotionEventActions.Down:
+                    miniCard.Animate()!.ScaleX(0.97f).ScaleY(0.97f).SetDuration(90).Start();
                     downRawX = prevRawX = ev.RawX;
                     downRawY = prevRawY = ev.RawY;
                     prevTimeMs = ev.EventTime;
@@ -1268,6 +1440,7 @@ public sealed class MainActivity : AppCompatActivity
 
                 case MotionEventActions.Up:
                 case MotionEventActions.Cancel:
+                    miniCard.Animate()!.ScaleX(1f).ScaleY(1f).SetDuration(200).SetInterpolator(new OvershootInterpolator()).Start();
                     if (axis == 1)
                     {
                         FinishSheetDragWithVelocity(emaVy);
@@ -1328,6 +1501,7 @@ public sealed class MainActivity : AppCompatActivity
 
     private void ShowQueueOverlay(bool visible)
     {
+        _waveformView.SetHostActive(!visible && _isFullPlayerExpanded && _isStarted);
         if (visible)
         {
             _queueOverlay.RefreshQueue();
@@ -1355,20 +1529,10 @@ public sealed class MainActivity : AppCompatActivity
 
         _fullPlayerSheet.TranslationY = (1f - t) * h;
 
-        // Zero per-frame drawable allocations: only toggle rounded vs flat corners at endpoints!
-        bool wantSheetRounded = t < 0.992f;
-        if (wantSheetRounded != _sheetCurrentlyRounded)
-        {
-            _sheetCurrentlyRounded = wantSheetRounded;
-            _fullPlayerSheet.Background = wantSheetRounded ? _sheetBgRounded : _sheetBgFlat;
-        }
-
-        bool wantLibRounded = t > 0.02f;
-        if (wantLibRounded != _libCurrentlyRounded)
-        {
-            _libCurrentlyRounded = wantLibRounded;
-            _libraryShell.Background = wantLibRounded ? _libBgRounded : _libBgFlat;
-        }
+        _sheetBackground.SetCornerRadius(Dp(26) * (1f - t));
+        _libraryBackground.SetCornerRadius(Dp(18) * t);
+        ScaleCover(_coverScale.Value, t);
+        _playerDetails.TranslationY = Dp(16) * (1f - t);
 
         // Smooth predictive depth effect on underlying library (pure GPU transform properties only!)
         float libScale = 1f - (t * 0.05f);
@@ -1469,7 +1633,9 @@ public sealed class MainActivity : AppCompatActivity
             RefreshListContent();
             RefreshPlayerControls();
             if (_isSettingsTabActive)
+            {
                 _settingsView.RefreshState();
+            }
         });
         _svc.Navidrome.DownloadStateChanged += _onNavDownloadStateHandler;
         _svc.YouTube.StatusChanged += OnYouTubeDownloadStatus;
@@ -1488,11 +1654,16 @@ public sealed class MainActivity : AppCompatActivity
 
     private void OnPlaybackStateChanged() => RunOnUiThread(() =>
     {
+        (TrackDescriptor? previous, TrackDescriptor? next) = _svc.Playback.GetAdjacentQueueTracks();
+        if (_boundArtwork != (previous?.Id, _svc.Playback.CurrentTrack?.Id, next?.Id))
+        {
+            BindCurrentAndNeighborArtwork(_svc.Playback.CurrentTrack);
+        }
         RefreshPlayerControls();
         SchedulePlaybackProgressTick();
     });
 
-    private void OnPlaybackFavoriteChanged() => RunOnUiThread(RefreshListContent);
+    private void OnPlaybackFavoriteChanged() => RunOnUiThread(() => RefreshListContent());
 
     private void OnAppUpdateStateChanged() => RunOnUiThread(() => _settingsView.RefreshAppUpdate());
 
@@ -1510,12 +1681,11 @@ public sealed class MainActivity : AppCompatActivity
     private void OnYouTubeDownloadQueueChanged() => RunOnUiThread(() =>
     {
         RefreshYouTubeDownloadQueueUi();
-        if (_isSettingsTabActive)
-            _settingsView.RefreshState();
     });
 
     private void OnYouTubeTrackCompleted(TrackDescriptor track) => RunOnUiThread(() =>
     {
+        _ytBrowserView.RefreshOfflineStatus();
         long? handoffStart = null;
         if (!string.IsNullOrEmpty(_pendingBrowserHandoffVideoId) &&
             string.Equals(_pendingBrowserHandoffVideoId, track.ExternalId, StringComparison.OrdinalIgnoreCase))
@@ -1532,138 +1702,30 @@ public sealed class MainActivity : AppCompatActivity
 
         if (handoffStart.HasValue)
         {
-            ShowToast($"▶ Продолжено в фоне: {track.Title}");
+            ShowToast($"Продолжено в фоне: {track.Title}");
         }
         else if (started)
         {
-            ShowToast($"▶ Запущено после загрузки: {track.Title}");
+            ShowToast($"Запущено после загрузки: {track.Title}");
         }
     });
 
-    private void RefreshYouTubeDownloadQueueUi()
-    {
-        if (_svc.Playback.ActiveSection != MediaSection.YouTube || _isSettingsTabActive)
-        {
-            _ytDownloadQueueCard.Visibility = ViewStates.Gone;
-            return;
-        }
-
-        var jobs = _svc.YouTubeDownloads.GetQueueSnapshot();
-        if (jobs.Count == 0)
-        {
-            _ytDownloadQueueCard.Visibility = ViewStates.Gone;
-            return;
-        }
-
-        _ytDownloadQueueCard.Visibility = ViewStates.Visible;
-        _ytDownloadQueueCard.RemoveAllViews();
-
-        var hdr = new TextView(this)
-        {
-            Text = $"⬇ ОЧЕРЕДЬ ЗАГРУЗКИ YOUTUBE ({jobs.Count})",
-            TextSize = 10.5f,
-            Typeface = Typeface.DefaultBold
-        };
-        hdr.SetTextColor(ObsidianColors.AccentYouTube);
-        _ytDownloadQueueCard.AddView(hdr, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
-        {
-            BottomMargin = Dp(6)
-        });
-
-        foreach (var job in jobs)
-        {
-            var itemCol = new LinearLayout(this) { Orientation = Orientation.Vertical };
-            itemCol.SetPadding(Dp(8), Dp(6), Dp(8), Dp(6));
-            itemCol.Background = ObsidianColors.RoundedRect(
-                Color.ParseColor("#12FFFFFF"),
-                Dp(10),
-                ObsidianColors.BorderSubtle,
-                Math.Max(1, Dp(1)));
-
-            var topRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-            topRow.SetGravity(GravityFlags.CenterVertical);
-
-            string qBadge = job.Quality switch
-            {
-                YouTubeDownloadQuality.AudioOnlyOpus => "Opus",
-                YouTubeDownloadQuality.Video720p => "720p",
-                _ => "1080p"
-            };
-            string pctText = job.Percent.HasValue ? $" · {job.Percent.Value}%" : string.Empty;
-            var titleTv = new TextView(this)
-            {
-                Text = $"{(job.IsActive ? "⬇ " : "⏳ ")}{job.VideoId} [{qBadge}]{pctText}",
-                TextSize = 12f,
-                Typeface = Typeface.DefaultBold
-            };
-            titleTv.SetSingleLine(true);
-            titleTv.SetTextColor(ObsidianColors.TextPrimary);
-
-            var cancelBtn = new TextView(this)
-            {
-                Text = "✕",
-                TextSize = 12f,
-                Typeface = Typeface.DefaultBold,
-                Gravity = GravityFlags.Center,
-                Clickable = true,
-                Focusable = true,
-                ContentDescription = "Отменить загрузку",
-                Background = ObsidianUiFactory.WithRipple(null)
-            };
-            cancelBtn.SetMinimumWidth(Dp(48));
-            cancelBtn.SetMinimumHeight(Dp(48));
-            cancelBtn.SetTextColor(ObsidianColors.TextMuted);
-            int jobId = job.JobId;
-            cancelBtn.Click += (_, _) =>
-            {
-                _svc.YouTubeDownloads.CancelJob(jobId);
-                ShowToast("Загрузка отменена");
-                RefreshYouTubeDownloadQueueUi();
-            };
-
-            topRow.AddView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(6) });
-            topRow.AddView(cancelBtn, new LinearLayout.LayoutParams(Dp(48), Dp(48)));
-
-            var statusTv = new TextView(this)
-            {
-                Text = job.StatusText,
-                TextSize = 10.5f
-            };
-            statusTv.SetSingleLine(true);
-            statusTv.SetTextColor(ObsidianColors.TextMuted);
-
-            var progressBar = new ProgressBar(this, null, global::Android.Resource.Attribute.ProgressBarStyleHorizontal)
-            {
-                Max = 100,
-                Indeterminate = !job.Percent.HasValue && job.IsActive,
-                Progress = job.Percent ?? 0
-            };
-            progressBar.ProgressTintList = global::Android.Content.Res.ColorStateList.ValueOf(ObsidianColors.AccentYouTube);
-            progressBar.IndeterminateTintList = global::Android.Content.Res.ColorStateList.ValueOf(ObsidianColors.AccentYouTube);
-
-            itemCol.AddView(topRow);
-            itemCol.AddView(statusTv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(2) });
-            itemCol.AddView(progressBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(6)) { TopMargin = Dp(4) });
-
-            _ytDownloadQueueCard.AddView(itemCol, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
-            {
-                BottomMargin = Dp(5)
-            });
-        }
-    }
+    private (string? Previous, string? Current, string? Next) _boundArtwork;
 
     private void BindCurrentAndNeighborArtwork(TrackDescriptor? current)
     {
         var fallbackColor = ObsidianColors.ForSection(_svc.Playback.ActiveSection);
         _ambientGlow.SetGlowColor(fallbackColor);
 
+        (TrackDescriptor? prev, TrackDescriptor? next) = _svc.Playback.GetAdjacentQueueTracks();
+        _boundArtwork = (prev?.Id, current?.Id, next?.Id);
+        _artworkCarousel.SetTracks(prev?.Id, current?.Id, next?.Id);
         _svc.CoverArt.BindToImageView(_miniCoverImage, current, Dp(56));
         _svc.CoverArt.BindToImageView(_artworkCarousel.CurrentCoverImage, current, Dp(340), dominant =>
         {
             _ambientGlow.SetGlowColor(dominant);
         });
 
-        var (prev, next) = _svc.Playback.GetAdjacentQueueTracks();
         _svc.CoverArt.BindToImageView(_artworkCarousel.PrevCoverImage, prev, Dp(260));
         _svc.CoverArt.BindToImageView(_artworkCarousel.NextCoverImage, next, Dp(260));
     }
@@ -1687,6 +1749,7 @@ public sealed class MainActivity : AppCompatActivity
             _ytBrowserView.SetTabVisible(false);
             _bottomNav.SetActiveTab(ObsidianBottomNavBar.TabSettings, animate: true);
             ApplySettingsVisibility();
+            AnimatePage(_settingsView);
             _settingsView.RefreshState();
             return;
         }
@@ -1707,6 +1770,7 @@ public sealed class MainActivity : AppCompatActivity
         else if (wasSettings)
         {
             RefreshAllUi(rebuildPages: false);
+            AnimatePage(_pagerHost);
         }
     }
 
@@ -1718,13 +1782,22 @@ public sealed class MainActivity : AppCompatActivity
 
     private void ApplySettingsVisibility()
     {
+        bool youtube = !_isSettingsTabActive && _svc.Playback.ActiveSection == MediaSection.YouTube;
+        _quickIcon.SetImageResource(youtube ? Resource.Drawable.ic_add : Resource.Drawable.ic_refresh);
+        _quickAction.ContentDescription = youtube ? "Скачать по ссылке" :
+            _isSettingsTabActive ? "Проверить обновления" : "Синхронизировать";
+        if (!youtube)
+        {
+            _downloadBadge.Visibility = ViewStates.Gone;
+        }
         if (_isSettingsTabActive)
         {
-            Color settingsAccent = Color.ParseColor("#CBD5E1");
+            Color settingsAccent = ObsidianColors.TextSecondary;
             _hdrKickerDot.Background = ObsidianColors.Circle(settingsAccent);
-            _hdrKicker.SetTextColor(settingsAccent);
-            _hdrKicker.Text = "ОБЩИЕ ПАРАМЕТРЫ · ДИАГНОСТИКА";
-            _hdrTitle.Text = "Настройки";
+            _hdrKicker.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
+        _hdrKicker.SetTextColor(settingsAccent);
+            _hdrKicker.Text = $"EXON · {_svc.AppUpdates.CurrentVersion}";
+            _hdrTitle.Text = GetString(Resource.String.settings);
             _btnSearch.Visibility = ViewStates.Gone;
             _searchDrawer.Visibility = ViewStates.Gone;
             _tabStrip.Visibility = ViewStates.Gone;
@@ -1754,6 +1827,7 @@ public sealed class MainActivity : AppCompatActivity
         if (target != MediaSection.YouTube && _currentSubTab == SubTab.YouTubeBrowser)
             _currentSubTab = SubTab.Library;
 
+        _filterIndex = 0;
         _svc.Playback.SwitchSection(target);
         RefreshAllUi(rebuildPages: true);
     }
@@ -1766,11 +1840,12 @@ public sealed class MainActivity : AppCompatActivity
         if (!_isSettingsTabActive)
         {
             _hdrKickerDot.Background = ObsidianColors.Circle(accent);
-            _hdrKicker.SetTextColor(accent);
+            _hdrKicker.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
+        _hdrKicker.SetTextColor(accent);
             _hdrKicker.Text = sec switch
             {
-                MediaSection.Navidrome => "DIRECT PLAY · OPENSUBSONIC",
-                MediaSection.YouTube => $"ФОНОВЫЙ МОДУЛЬ · ЛИМИТ {_svc.YouTube.GetQuotaLimitGb()} ГБ",
+                MediaSection.Navidrome => "МУЗЫКА · OPENSUBSONIC",
+                MediaSection.YouTube => $"ЛИМИТ {_svc.YouTube.GetQuotaLimitGb()} ГБ",
                 _ => "EXON"
             };
             _hdrTitle.Text = GetSectionDisplayName(sec);
@@ -1784,8 +1859,8 @@ public sealed class MainActivity : AppCompatActivity
         ApplySettingsVisibility();
 
         string[] tabTitles = sec == MediaSection.YouTube
-            ? new[] { "Скачанное", "♥ Избранное", "Плейлисты", "Браузер" }
-            : new[] { "Треки", "♥ Избранное", "Плейлисты" };
+            ? new[] { "Скачанное", GetString(Resource.String.favorites), GetString(Resource.String.playlists), "Браузер" }
+            : new[] { "Треки", GetString(Resource.String.favorites), GetString(Resource.String.playlists) };
 
         int tabIdx = Math.Clamp((int)_currentSubTab, 0, tabTitles.Length - 1);
         _currentSubTab = (SubTab)tabIdx;
@@ -1801,7 +1876,7 @@ public sealed class MainActivity : AppCompatActivity
         _tabStrip.SetTabs(tabTitles, tabIdx, accent);
         _waveformView.SetAccentColor(accent);
         _miniProgressFill.SetBackgroundColor(accent);
-        _miniPlayBtn.Background = ObsidianUiFactory.WithRipple(ObsidianColors.Circle(accent));
+        _miniPlayBtn.Background = ObsidianUiFactory.WithRipple(new InsetDrawable(ObsidianColors.Circle(accent), Dp(6)));
 
         RefreshChromeForActiveTab();
         RefreshYouTubeDownloadQueueUi();
@@ -1817,46 +1892,6 @@ public sealed class MainActivity : AppCompatActivity
         _ytBrowserView.SetTabVisible(inYtBrowser && !_isFullPlayerExpanded);
     }
 
-    private List<TrackDescriptor> QueryTracks(MediaSection sec, bool favoritesOnly)
-        => _svc.Database.GetTracks(sec, favoritesOnly: favoritesOnly, searchQuery: _searchFilter);
-
-    private void RefreshListContent()
-    {
-        var sec = _svc.Playback.ActiveSection;
-        Color accent = ObsidianColors.ForSection(sec);
-        string? activeId = _svc.Playback.CurrentTrack?.Id;
-        bool isPlaying = _svc.Playback.GetLiveProgress().IsPlaying;
-
-        var rawAll = _svc.Database.GetTracks(sec, favoritesOnly: false, searchQuery: _searchFilter);
-        var rawFav = _svc.Database.GetTracks(sec, favoritesOnly: true, searchQuery: _searchFilter);
-        var ytProgress = sec == MediaSection.YouTube ? _svc.Database.GetAllYouTubeProgressMap() : null;
-
-        _page0Adapter.BindTracks(rawAll, activeId, isPlaying, sec, accent, ytProgress);
-        _page1Adapter.BindTracks(rawFav, activeId, isPlaying, sec, accent, ytProgress);
-
-        if (_openedPlaylist is not null)
-        {
-            var detail = _svc.Database.GetPlaylistDetail(_openedPlaylist.Id);
-            var plTracks = detail?.Tracks.ToList() ?? new List<TrackDescriptor>();
-            _btnPlaylistBack.Visibility = ViewStates.Visible;
-            _playlistToolbarTitle.Text = _openedPlaylist.Name;
-            _playlistToolbarSub.Text = $"{plTracks.Count} треков · {FormatDuration(_openedPlaylist.TotalDuration)}";
-            _btnPlaylistAction.Text = sec == MediaSection.Navidrome ? "⬇ Офлайн" : "✨ Волна";
-            StyleFilterChip(_btnPlaylistAction, true, accent);
-            _page2Adapter.BindTracks(plTracks, activeId, isPlaying, sec, accent, ytProgress);
-        }
-        else
-        {
-            var playlists = _svc.Database.GetPlaylists(sec);
-            _btnPlaylistBack.Visibility = ViewStates.Gone;
-            _playlistToolbarTitle.Text = "Плейлисты";
-            _playlistToolbarSub.Text = $"Изолированы в разделе {GetSectionDisplayName(sec)}";
-            _btnPlaylistAction.Text = "+ Плейлист";
-            StyleFilterChip(_btnPlaylistAction, true, accent);
-            _page2Adapter.BindPlaylists(playlists, accent);
-        }
-    }
-
     private void RefreshPlayerControls()
     {
         var cur = _svc.Playback.CurrentTrack;
@@ -1864,6 +1899,10 @@ public sealed class MainActivity : AppCompatActivity
         var sec = _svc.Playback.ActiveSection;
         Color accent = ObsidianColors.ForSection(sec);
 
+        _coverScale.AnimateTo(isPlaying ? 1f : 0.93f);
+        _fpRepeatIcon.SetImageResource(_svc.Playback.RepeatMode == RepeatMode.One ?
+            Resource.Drawable.ic_repeat_one : Resource.Drawable.ic_repeat);
+        _fpBtnSmart.Visibility = sec == MediaSection.Navidrome ? ViewStates.Visible : ViewStates.Invisible;
         _fpBtnQueue.Text = $"Очередь ({_svc.Playback.ActiveQueue.Count})";
         if (_queueOverlay.Visibility == ViewStates.Visible)
             _queueOverlay.RefreshQueue();
@@ -1874,9 +1913,9 @@ public sealed class MainActivity : AppCompatActivity
         if (cur is null)
         {
             _miniTitle.Text = $"{GetSectionDisplayName(sec)}: очередь пуста";
-            _miniSubtitle.Text = "Тапни трек или запусти Умную волну";
+            _miniSubtitle.Text = GetString(Resource.String.play_hint);
             _miniPlayIcon.SetImageResource(Resource.Drawable.ic_play);
-            _fpTitle.Text = "Очередь пуста";
+            _fpTitle.Text = GetString(Resource.String.empty_queue);
             _fpArtist.Text = string.Empty;
             _fpBadgesRow.RemoveAllViews();
             _fpBtnVideo.Visibility = ViewStates.Gone;
@@ -1891,11 +1930,11 @@ public sealed class MainActivity : AppCompatActivity
 
         bool isDownloading = _svc.Navidrome.IsTrackDownloading(cur.Id);
         string dlText = isDownloading
-            ? "⬇ Качается..."
-            : (cur.IsDownloadedLocally ? "✓ Офлайн" : "Direct Stream");
+            ? "Качается..."
+            : (cur.IsDownloadedLocally ? "Офлайн" : "Поток");
 
         _miniTitle.Text = cur.Title;
-        _miniSubtitle.Text = $"{cur.Artist} · {dlText} · ▶ {cur.PlayCount}";
+        _miniSubtitle.Text = $"{cur.Artist} · {dlText} · {cur.PlayCount} просл.";
         _miniPlayIcon.SetImageResource(isPlaying ? Resource.Drawable.ic_pause : Resource.Drawable.ic_play);
 
         _fpSectionLabel.Text = GetSectionDisplayName(sec);
@@ -1913,24 +1952,24 @@ public sealed class MainActivity : AppCompatActivity
 
         bool smart = _svc.Playback.IsSmartOrderEnabled;
         _fpSmartIcon.SetColorFilter(smart ? accent : ObsidianColors.TextMuted, PorterDuff.Mode.SrcIn);
-        _fpBtnSmart.Background = smart
+        _fpBtnSmart.Background = ObsidianUiFactory.WithRipple(smart
             ? ObsidianColors.Circle(ObsidianColors.WithAlpha(accent, 42))
-            : null;
+            : null);
 
         bool rep = _svc.Playback.RepeatMode != RepeatMode.Off;
         _fpRepeatIcon.SetColorFilter(rep ? accent : ObsidianColors.TextMuted, PorterDuff.Mode.SrcIn);
-        _fpBtnRepeat.Background = rep
+        _fpBtnRepeat.Background = ObsidianUiFactory.WithRipple(rep
             ? ObsidianColors.Circle(ObsidianColors.WithAlpha(accent, 42))
-            : null;
+            : null);
 
         _fpBtnSpeed.Text = $"{_svc.Playback.PlaybackSpeed:0.##}x";
 
         _fpBtnDownload.Visibility = sec == MediaSection.Navidrome ? ViewStates.Visible : ViewStates.Gone;
         _fpBtnDownload.Enabled = !isDownloading;
-        _fpBtnDownload.Text = isDownloading ? "⬇ Качается..." : cur.IsDownloadedLocally ? "✓ В памяти" : "⬇ Скачать";
+        _fpBtnDownload.Text = isDownloading ? "Качается..." : cur.IsDownloadedLocally ? "В памяти" : "Скачать";
         StylePillButton(_fpBtnDownload, cur.IsDownloadedLocally, accent);
 
-        _fpBtnRg.Text = _svc.Playback.IsReplayGainEnabled ? "RG ON" : "RG OFF";
+        _fpBtnRg.Text = _svc.Playback.IsReplayGainEnabled ? "RG вкл" : "RG выкл";
         StylePillButton(_fpBtnRg, _svc.Playback.IsReplayGainEnabled, accent);
 
         _fpBtnVideo.Visibility = hasVideo ? ViewStates.Visible : ViewStates.Gone;
@@ -1944,10 +1983,10 @@ public sealed class MainActivity : AppCompatActivity
         AddTelemetryPill(
             dlText,
             cur.IsDownloadedLocally ? ObsidianColors.OfflineGreenText : ObsidianColors.TextMuted,
-            cur.IsDownloadedLocally ? ObsidianColors.OfflineGreenBg : Color.ParseColor("#14FFFFFF"));
-        AddTelemetryPill($"▶ {cur.PlayCount}", ObsidianColors.TextMuted, Color.ParseColor("#14FFFFFF"));
+            cur.IsDownloadedLocally ? ObsidianColors.OfflineGreenBg : ObsidianColors.TintSoft);
+        AddTelemetryPill($"Прослушано · {cur.PlayCount}", ObsidianColors.TextMuted, ObsidianColors.TintSoft);
         if (cur.ReplayGainTrackDb.HasValue && _svc.Playback.IsReplayGainEnabled)
-            AddTelemetryPill($"RG {cur.ReplayGainTrackDb.Value:+0.0;-0.0} dB", ObsidianColors.TextMuted, Color.ParseColor("#14FFFFFF"));
+            AddTelemetryPill($"RG {cur.ReplayGainTrackDb.Value:+0.0;-0.0} dB", ObsidianColors.TextMuted, ObsidianColors.TintSoft);
     }
 
     private void AddTelemetryPill(string text, Color fg, Color bg)
@@ -1967,17 +2006,14 @@ public sealed class MainActivity : AppCompatActivity
 
     private void UpdateMiniProgressBar(long posMs, long durMs)
     {
-        int trackW = Math.Max(0, _miniPlayerCard.Width - Dp(20));
-        float frac = durMs > 0 ? Math.Clamp((float)posMs / durMs, 0f, 1f) : 0f;
-        if (_miniProgressFill.LayoutParameters is FrameLayout.LayoutParams lp)
-        {
-            int targetW = (int)MathF.Round(trackW * frac);
-            if (lp.Width != targetW)
-            {
-                lp.Width = targetW;
-                _miniProgressFill.LayoutParameters = lp;
-            }
-        }
+        float fraction = durMs > 0 ? Math.Clamp((float)posMs / durMs, 0f, 1f) : 0f;
+        _miniProgressFill.Animate()!.ScaleX(fraction).SetDuration(PLAYBACK_PROGRESS_INTERVAL_MS).Start();
+    }
+
+    private static void SetTransportEnabled(View view, bool enabled)
+    {
+        view.Enabled = enabled;
+        view.Alpha = enabled ? 1f : 0.35f;
     }
 
     private void SchedulePlaybackProgressTick()
@@ -2024,6 +2060,9 @@ public sealed class MainActivity : AppCompatActivity
             _lblTimeTotal.Text = total;
         }
 
+        SetTransportEnabled(_fpBtnPrev, _svc.Playback.CanSkipPrevious());
+        SetTransportEnabled(_fpBtnNext, _svc.Playback.CanSkipNext());
+        SetTransportEnabled(_miniNext, _fpBtnNext.Enabled);
         UpdateMiniProgressBar(positionMs, durationMs);
     }
 
@@ -2054,20 +2093,50 @@ public sealed class MainActivity : AppCompatActivity
     private void ToggleSearchDrawer(bool open)
     {
         _searchOpen = open;
-        _searchDrawer.Visibility = open ? ViewStates.Visible : ViewStates.Gone;
+        _searchAnimation?.Cancel();
+        float from = _searchDrawer.Visibility == ViewStates.Visible ? _searchDrawer.Alpha : 0f;
+        _searchDrawer.Visibility = ViewStates.Visible;
+        _searchAnimation = ValueAnimator.OfFloat(from, open ? 1f : 0f)!;
+        _searchAnimation.SetDuration(200);
+        _searchAnimation.SetInterpolator(new AccelerateDecelerateInterpolator());
+        _searchAnimation.Update += (_, e) =>
+        {
+            float value = (float)e.Animation!.AnimatedValue!;
+            _searchDrawer.Alpha = value;
+            ViewGroup.LayoutParams layout = _searchDrawer.LayoutParameters!;
+            layout.Height = (int)(Dp(52) * value);
+            _searchDrawer.LayoutParameters = layout;
+        };
+        _searchAnimation.AnimationEnd += (_, _) =>
+        {
+            if (!_searchOpen)
+            {
+                _searchDrawer.Visibility = ViewStates.Gone;
+            }
+        };
+        _searchAnimation.Start();
         Color accent = ObsidianColors.ForSection(_svc.Playback.ActiveSection);
-        _btnSearch.Background = ObsidianColors.Circle(
-            open ? ObsidianColors.WithAlpha(accent, 50) : Color.ParseColor("#0EFFFFFF"),
+        _btnSearch.Background = ObsidianUiFactory.WithRipple(new InsetDrawable(ObsidianColors.Circle(
+            open ? ObsidianColors.WithAlpha(accent, 50) : ObsidianColors.TintFaint,
             open ? ObsidianColors.WithAlpha(accent, 110) : ObsidianColors.BorderSubtle,
-            Math.Max(1, Dp(1)));
+            Math.Max(1, Dp(1))), Dp(5)));
         _icSearch.SetColorFilter(open ? accent : ObsidianColors.TextPrimary, PorterDuff.Mode.SrcIn);
 
         if (open)
         {
             _searchBox.RequestFocus();
+            _searchBox.Post(() =>
+            {
+                if (_searchOpen)
+                {
+                    (GetSystemService(InputMethodService) as InputMethodManager)?.ShowSoftInput(_searchBox, ShowFlags.Implicit);
+                }
+            });
         }
         else
         {
+            (GetSystemService(InputMethodService) as InputMethodManager)?.HideSoftInputFromWindow(_searchBox.WindowToken, HideSoftInputFlags.None);
+            _searchBox.ClearFocus();
             _searchBox.Text = string.Empty;
             _searchFilter = string.Empty;
             RefreshListContent();
@@ -2090,7 +2159,7 @@ public sealed class MainActivity : AppCompatActivity
         }
         catch (Exception ex)
         {
-            ExonLog.Error("Sync", $"Ошибка обновления раздела: {ex.Message}", ex);
+            ExonLog.Error("Sync", $"Library refresh failed: {ex.Message}", ex);
             ShowToast($"Ошибка обновления: {ex.Message}");
         }
     }
@@ -2117,7 +2186,7 @@ public sealed class MainActivity : AppCompatActivity
             }
             catch (Exception ex)
             {
-                ExonLog.Error("Navidrome", $"Ошибка синхронизации: {ex.Message}", ex);
+                ExonLog.Error("Navidrome", $"Sync failed: {ex.Message}", ex);
                 RunOnUiThread(() => ShowToast($"Ошибка Navidrome: {ex.Message}"));
             }
         });
@@ -2135,7 +2204,7 @@ public sealed class MainActivity : AppCompatActivity
             }
             catch (Exception ex)
             {
-                ExonLog.Error("YouTube", $"Ошибка обновления yt-dlp: {ex.Message}", ex);
+                ExonLog.Error("YouTube", $"yt-dlp update failed: {ex.Message}", ex);
                 RunOnUiThread(() => ShowToast($"Ошибка yt-dlp: {ex.Message}"));
             }
         });
@@ -2144,10 +2213,13 @@ public sealed class MainActivity : AppCompatActivity
     private void OnTrackRowClicked(IReadOnlyList<TrackDescriptor> displayedTracks, int index)
     {
         bool useSmart = _svc.Playback.ActiveSection == MediaSection.Navidrome && _svc.Playback.IsSmartOrderEnabled;
-        _svc.Playback.PlayFromList(_svc.Playback.ActiveSection, displayedTracks, index, enableSmartOrder: useSmart);
-
-        var cur = displayedTracks[index];
-        BindCurrentAndNeighborArtwork(cur);
+        TrackDescriptor cur = displayedTracks[index];
+        if (cur.Section != _svc.Playback.ActiveSection)
+        {
+            return;
+        }
+        _svc.Playback.PlayFromList(cur.Section, displayedTracks, index, enableSmartOrder: useSmart,
+            expectVideoSurface: cur.HasLocalVideo);
 
         if (_svc.Playback.ActiveSection == MediaSection.YouTube && cur.HasLocalVideo)
         {
@@ -2164,7 +2236,7 @@ public sealed class MainActivity : AppCompatActivity
             return;
         }
 
-        var pool = QueryTracks(sec, favoritesOnly: _currentSubTab == SubTab.Favorites);
+        IReadOnlyList<TrackDescriptor> pool = _page0Adapter.Tracks;
         if (pool.Count == 0)
         {
             ShowToast("В списке пока нет треков");
@@ -2173,7 +2245,7 @@ public sealed class MainActivity : AppCompatActivity
 
         int startIdx = Random.Shared.Next(pool.Count);
         _svc.Playback.PlayFromList(sec, pool, startIdx, enableSmartOrder: true);
-        ShowToast("✨ Запущена Умная волна");
+        ShowToast("Запущена Умная волна");
         SetFullPlayerExpanded(true);
     }
 
@@ -2203,7 +2275,7 @@ public sealed class MainActivity : AppCompatActivity
             var detail = _svc.Database.GetPlaylistDetail(_openedPlaylist.Id);
             if (detail is { Tracks.Count: > 0 })
             {
-                _svc.Playback.PlayFromList(sec, detail.Tracks, Random.Shared.Next(detail.Tracks.Count), enableSmartOrder: true);
+                _svc.Playback.PlayFromList(sec, detail.Tracks, 0, enableSmartOrder: false);
                 OpenCurrentPlayer();
             }
         }
@@ -2226,7 +2298,7 @@ public sealed class MainActivity : AppCompatActivity
             }
 
             bool force = track.IsDownloadedLocally;
-            ShowToast($"⬇ Скачивание: {track.Title}");
+            ShowToast($"Скачивание: {track.Title}");
             _ = Task.Run(async () =>
             {
                 try
@@ -2250,9 +2322,13 @@ public sealed class MainActivity : AppCompatActivity
         }
     }
 
-    private void OnForceDownloadNavidromeListClicked()
+    private async void OnForceDownloadNavidromeListClicked()
     {
-        var tracks = _svc.Database.GetTracks(MediaSection.Navidrome);
+        IReadOnlyList<TrackDescriptor> tracks = await Task.Run(() => _svc.Database.GetTracks(MediaSection.Navidrome));
+        if (IsDestroyed)
+        {
+            return;
+        }
         if (tracks.Count == 0)
         {
             ShowToast("Список треков Navidrome пуст — сначала синхронизируй сервер");
@@ -2263,19 +2339,17 @@ public sealed class MainActivity : AppCompatActivity
         string[] choices = missing > 0
             ? new[]
             {
-                $"⬇ Докачать не скачанные ({missing} шт.)",
-                $"⟳ Принудительно перекачать все ({tracks.Count} шт.)"
+                $"Докачать не скачанные ({missing} шт.)",
+                $"Принудительно перекачать все ({tracks.Count} шт.)"
             }
             : new[]
             {
-                $"⟳ Принудительно перекачать все ({tracks.Count} шт.)"
+                $"Принудительно перекачать все ({tracks.Count} шт.)"
             };
 
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Офлайн-загрузка Navidrome")!
-            .SetItems(choices, (_, e) =>
+        ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.download_title), choices, index =>
             {
-                bool forceAll = missing == 0 || e.Which == 1;
+                bool forceAll = missing == 0 || index == 1;
                 _ = Task.Run(async () =>
                 {
                     await _svc.Navidrome.DownloadTrackBatchOfflineAsync(tracks, forceRedownload: forceAll);
@@ -2285,82 +2359,90 @@ public sealed class MainActivity : AppCompatActivity
                         _settingsView.RefreshState();
                     });
                 });
-            })!
-            .SetNegativeButton("Отмена", (_, _) => { })!
-            .Show();
+            });
     }
 
     private void ShowAddTrackToQueueDialog()
     {
-        var sec = _svc.Playback.ActiveSection;
-        var allTracks = _svc.Database.GetTracks(sec);
-        if (allTracks.Count == 0)
+        MediaSection section = _svc.Playback.ActiveSection;
+        BottomSheetDialog sheet = new(this);
+        LinearLayout body = new(this) { Orientation = Orientation.Vertical };
+        body.SetPadding(Dp(12), Dp(16), Dp(12), Dp(12));
+        EditText search = AddInput(body, "Поиск трека");
+        RecyclerView list = new(this);
+        list.SetLayoutManager(new LinearLayoutManager(this));
+        TrackListAdapter adapter = new(this, _svc, false, () => { }, (tracks, position) =>
         {
-            ShowToast("Нет треков для добавления в очередь");
-            return;
-        }
-
-        var container = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        container.SetPadding(Dp(16), Dp(8), Dp(16), Dp(4));
-
-        var filterBox = new EditText(this) { Hint = "Поиск трека..." };
-        filterBox.SetSingleLine(true);
-
-        var listView = new ListView(this);
-        var displayed = new List<TrackDescriptor>(allTracks);
-        var adapter = new ArrayAdapter<string>(
-            this,
-            global::Android.Resource.Layout.SimpleListItem1,
-            displayed.Select(t => $"{t.Title} — {t.Artist}").ToList());
-        listView.Adapter = adapter;
-
-        filterBox.TextChanged += (_, e) =>
-        {
-            string q = (e.Text?.ToString() ?? string.Empty).Trim();
-            displayed.Clear();
-            foreach (var t in allTracks)
+            TrackDescriptor track = tracks[position];
+            sheet.Dismiss();
+            ObsidianUiFactory.ShowChoices(this, track.Title, ["Поставить следующим", "В конец очереди"], index =>
             {
-                if (string.IsNullOrEmpty(q) ||
-                    t.Title.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    t.Artist.Contains(q, StringComparison.OrdinalIgnoreCase))
-                {
-                    displayed.Add(t);
-                }
-            }
-            adapter.Clear();
-            foreach (var t in displayed)
-                adapter.Add($"{t.Title} — {t.Artist}");
-            adapter.NotifyDataSetChanged();
-        };
-
-        container.AddView(filterBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
-        container.AddView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(320)));
-
-        var dlg = new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Добавить трек в очередь")!
-            .SetView(container)!
-            .SetNegativeButton("Закрыть", (_, _) => { })!
-            .Create()!;
-
-        listView.ItemClick += (_, e) =>
+                _svc.Playback.AddToQueue(track, index == 0);
+                _queueOverlay.RefreshQueue();
+            });
+        }, track => _ = _svc.Playback.ToggleFavoriteForTrackAsync(track), ShowTrackContextMenu, _ => { }, _ => { });
+        list.SetAdapter(adapter);
+        body.AddView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(350)));
+        sheet.SetContentView(body);
+        CancellationTokenSource? request = null;
+        async Task SearchAsync(string query, CancellationToken cancellationToken)
         {
-            if (e.Position < 0 || e.Position >= displayed.Count) return;
-            var picked = displayed[e.Position];
-            dlg.Dismiss();
-
-            new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-                .SetTitle(picked.Title)!
-                .SetItems(new[] { "➕ Поставить следующим", "➕ В конец очереди" }, (_, choice) =>
+            try
+            {
+                if (query.Length > 0)
                 {
-                    bool playNext = choice.Which == 0;
-                    _svc.Playback.AddToQueue(picked, playNext);
-                    _queueOverlay.RefreshQueue();
-                    ShowToast(playNext ? $"Следующим: {picked.Title}" : $"В конец очереди: {picked.Title}");
-                })!
-                .Show();
+                    await Task.Delay(SEARCH_DELAY_MS, cancellationToken);
+                }
+                IReadOnlyList<TrackDescriptor> tracks = await Task.Run(
+                    () => _svc.Database.GetTracks(section, searchQuery: query, cancellationToken: cancellationToken), cancellationToken);
+                await adapter.BindAsync(section, tracks, null, null, false, null,
+                    "Треки не найдены", null, cancellationToken);
+            }
+            catch (System.OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                ExonLog.Error("Queue", "Could not list tracks.", ex);
+                ShowToast("Не удалось загрузить список треков");
+            }
+        }
+        void Search()
+        {
+            request?.Cancel();
+            request?.Dispose();
+            request = new CancellationTokenSource();
+            _ = SearchAsync(search.Text ?? string.Empty, request.Token);
+        }
+        search.TextChanged += (_, _) => Search();
+        sheet.DismissEvent += (_, _) =>
+        {
+            request?.Cancel();
+            request?.Dispose();
         };
+        sheet.Show();
+        Search();
+    }
 
-        dlg.Show();
+    private EditText AddInput(LinearLayout parent, string hint, string? value = null, bool password = false)
+    {
+        TextInputLayout field = new(this) { Hint = hint };
+        TextInputEditText input = new(this) { Text = value };
+        input.SetSingleLine(true);
+        if (password)
+        {
+            input.InputType = global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword;
+            input.SaveEnabled = false;
+            field.EndIconMode = TextInputLayout.EndIconPasswordToggle;
+            if (_svc.Navidrome.IsConfigured)
+            {
+                field.HelperText = GetString(Resource.String.keep_password);
+            }
+        }
+        field.AddView(input);
+        parent.AddView(field, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent,
+            ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(6) });
+        return input;
     }
 
     private void ShowNavidromeServerDialog()
@@ -2368,25 +2450,16 @@ public sealed class MainActivity : AppCompatActivity
         var layout = new LinearLayout(this) { Orientation = Orientation.Vertical };
         layout.SetPadding(Dp(20), Dp(12), Dp(20), Dp(8));
 
-        var urlBox = new EditText(this) { Hint = "https://music.funandchecks.ru", Text = _svc.Database.GetSetting("nav_url") ?? string.Empty };
-        var userBox = new EditText(this) { Hint = "Логин Navidrome", Text = _svc.Database.GetSetting("nav_user") ?? string.Empty };
-        var passBox = new EditText(this)
-        {
-            Hint = "Пароль Navidrome",
-            Text = _svc.Database.GetSetting("nav_pass") ?? string.Empty,
-            InputType = global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword
-        };
-        var compBox = new EditText(this) { Hint = "URL Companion (пусто = /exon)", Text = _svc.Database.GetSetting("companion_url") ?? string.Empty };
-
-        layout.AddView(urlBox);
-        layout.AddView(userBox);
-        layout.AddView(passBox);
-        layout.AddView(compBox);
-
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Navidrome + Companion")!
-            .SetView(layout)!
-            .SetPositiveButton("Сохранить и синк", (_, _) =>
+        EditText urlBox = AddInput(layout, "Адрес Navidrome (HTTPS)", _svc.Database.GetSetting("nav_url"));
+        EditText userBox = AddInput(layout, "Логин Navidrome", _svc.Database.GetSetting("nav_user"));
+        EditText passBox = AddInput(layout, "Пароль Navidrome", password: true);
+        EditText compBox = AddInput(layout, "URL Companion (по умолчанию /exon)", _svc.Database.GetSetting("companion_url"));
+        ScrollView scroll = new(this);
+        scroll.AddView(layout);
+        new MaterialAlertDialogBuilder(this)
+            .SetTitle(GetString(Resource.String.server_title))!
+            .SetView(scroll)!
+            .SetPositiveButton("Сохранить и обновить", (_, _) =>
             {
                 string u = urlBox.Text ?? string.Empty;
                 string usr = userBox.Text ?? string.Empty;
@@ -2413,7 +2486,7 @@ public sealed class MainActivity : AppCompatActivity
                     }
                     catch (Exception ex)
                     {
-                        ExonLog.Error("Navidrome", $"Ошибка сети/авторизации: {ex.Message}", ex);
+                        ExonLog.Error("Navidrome", $"Connection or authentication failed: {ex.Message}", ex);
                         RunOnUiThread(() => ShowToast($"Ошибка сети: {ex.Message}"));
                     }
                 });
@@ -2436,7 +2509,7 @@ public sealed class MainActivity : AppCompatActivity
                     });
                 }
             })!
-            .SetNegativeButton("Отмена", (_, _) => { })!
+            .SetNegativeButton(GetString(Resource.String.cancel), (_, _) => { })!
             .Show();
     }
 
@@ -2449,7 +2522,7 @@ public sealed class MainActivity : AppCompatActivity
 
         if (missing.Count > 0)
         {
-            ExonLog.Info("Permissions", $"Запрос системных разрешений: {string.Join(", ", missing)}");
+            ExonLog.Info("Permissions", $"Requesting permissions: {string.Join(", ", missing)}");
             RequestPermissions(missing.ToArray(), 2002);
         }
     }
@@ -2457,22 +2530,18 @@ public sealed class MainActivity : AppCompatActivity
     private void RequestAllRuntimePermissions()
     {
         var missing = new List<string>();
-        if (!OperatingSystem.IsAndroidVersionAtLeast(30) &&
-            CheckSelfPermission(Manifest.Permission.WriteExternalStorage) != Permission.Granted)
-            missing.Add(Manifest.Permission.WriteExternalStorage);
-
         if (OperatingSystem.IsAndroidVersionAtLeast(33) &&
             CheckSelfPermission(Manifest.Permission.PostNotifications) != Permission.Granted)
             missing.Add(Manifest.Permission.PostNotifications);
 
         if (missing.Count > 0)
         {
-            ExonLog.Info("Permissions", $"Ручной запрос разрешений: {string.Join(", ", missing)}");
+            ExonLog.Info("Permissions", $"Requesting permissions: {string.Join(", ", missing)}");
             RequestPermissions(missing.ToArray(), 2002);
         }
         else
         {
-            ShowToast("Все необходимые разрешения уже выданы ✓");
+            ShowToast("Все необходимые разрешения уже выданы");
             _settingsView.RefreshState();
         }
     }
@@ -2487,7 +2556,7 @@ public sealed class MainActivity : AppCompatActivity
         }
         catch (Exception ex)
         {
-            ExonLog.Error("Permissions", $"Не удалось открыть настройки приложения: {ex.Message}", ex);
+            ExonLog.Error("Permissions", $"Could not open application settings: {ex.Message}", ex);
             ShowToast("Не удалось открыть настройки Android");
         }
     }
@@ -2505,10 +2574,17 @@ public sealed class MainActivity : AppCompatActivity
 
     private void ShowPasteYouTubeUrlDialog()
     {
-        var input = new EditText(this) { Hint = "https://youtu.be/..." };
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Скачать с YouTube")!
-            .SetView(input)!
+        ClipboardManager? clipboard = GetSystemService(ClipboardService) as ClipboardManager;
+        ClipData? clip = clipboard?.PrimaryClip;
+        string? text = clip is { ItemCount: > 0 } ? clip.GetItemAt(0)?.Text : null;
+        string? candidate = YouTubeDownloadService.TryExtractVideoId(text) is null ? null : text;
+        LinearLayout layout = new(this) { Orientation = Orientation.Vertical };
+        layout.SetPadding(Dp(16), Dp(12), Dp(16), 0);
+        EditText input = AddInput(layout, "Ссылка на YouTube", candidate);
+        input.SetSelectAllOnFocus(true);
+        new MaterialAlertDialogBuilder(this)
+            .SetTitle(GetString(Resource.String.youtube_download_title))!
+            .SetView(layout)!
             .SetPositiveButton("Видео до 1080p", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.Video1080p))!
             .SetNeutralButton("Только аудио", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.AudioOnlyOpus))!
             .SetNegativeButton("До 720p", (_, _) => EnqueueYouTubeDownload(input.Text ?? "", YouTubeDownloadQuality.Video720p))!
@@ -2518,22 +2594,19 @@ public sealed class MainActivity : AppCompatActivity
     private void ShowYouTubeQuotaPickerDialog()
     {
         int[] quotas = { 2, 5, 10, 20, 50 };
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Лимит хранилища YouTube")!
-            .SetItems(quotas.Select(q => $"{q} ГБ").ToArray(), (_, e) =>
+        ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.quota), quotas.Select(q => $"{q} ГБ").ToArray(), index =>
             {
-                _svc.YouTube.SetQuotaLimitGb(quotas[e.Which]);
+                _svc.YouTube.SetQuotaLimitGb(quotas[index]);
                 RefreshAllUi(false);
                 _settingsView.RefreshState();
-            })!
-            .Show();
+            });
     }
 
-    private void EnqueueYouTubeDownload(string url, YouTubeDownloadQuality quality)
+    private void EnqueueYouTubeDownload(string url, YouTubeDownloadQuality quality, string? title = null)
     {
         try
         {
-            bool queued = _svc.YouTubeDownloads.Enqueue(url, quality);
+            bool queued = _svc.YouTubeDownloads.Enqueue(url, quality, title);
             ShowToast(queued ? "Загрузка YouTube добавлена в очередь." : "Ролик уже в очереди загрузок.");
             RefreshYouTubeDownloadQueueUi();
         }
@@ -2550,10 +2623,12 @@ public sealed class MainActivity : AppCompatActivity
 
     private void ShowCreatePlaylistDialog(MediaSection section)
     {
-        var input = new EditText(this) { Hint = "Название нового плейлиста" };
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
+        LinearLayout layout = new(this) { Orientation = Orientation.Vertical };
+        layout.SetPadding(Dp(16), Dp(12), Dp(16), 0);
+        EditText input = AddInput(layout, "Название нового плейлиста");
+        new MaterialAlertDialogBuilder(this)
             .SetTitle($"Новый плейлист ({GetSectionDisplayName(section)})")!
-            .SetView(input)!
+            .SetView(layout)!
             .SetPositiveButton("Создать", (_, _) =>
             {
                 string name = input.Text?.Trim() ?? string.Empty;
@@ -2568,69 +2643,93 @@ public sealed class MainActivity : AppCompatActivity
                     RunOnUiThread(() => RefreshAllUi(false));
                 });
             })!
-            .SetNegativeButton("Отмена", (_, _) => { })!
+            .SetNegativeButton(GetString(Resource.String.cancel), (_, _) => { })!
             .Show();
     }
 
     private void ShowTrackContextMenu(TrackDescriptor track)
     {
-        var actions = new List<(string Label, Action Run)>
-        {
-            ("➕ Поставить следующим в очередь", () =>
-            {
-                _svc.Playback.AddToQueue(track, playNext: true);
-                ShowToast($"Следующим: {track.Title}");
-            }),
-            ("➕ Добавить в конец очереди", () =>
-            {
-                _svc.Playback.AddToQueue(track, playNext: false);
-                ShowToast($"В конец очереди: {track.Title}");
-            }),
-            (track.IsFavorite ? "Убрать из Понравившихся" : "♥ В Понравившиеся",
+        List<(string Label, int Icon, Action Run)> actions =
+        [
+            ("Поставить следующим", Resource.Drawable.ic_skip_next, () => _svc.Playback.AddToQueue(track, true)),
+            ("В конец очереди", Resource.Drawable.ic_queue, () => _svc.Playback.AddToQueue(track)),
+            (track.IsFavorite ? "Убрать из избранного" : "В избранное", Resource.Drawable.ic_heart_outline,
                 () => _ = _svc.Playback.ToggleFavoriteForTrackAsync(track)),
-            ("Добавить в плейлист...", () => ShowAddToPlaylistPicker(track))
-        };
-
+            (GetString(Resource.String.add_to_playlist), Resource.Drawable.ic_playlist, () => ShowAddToPlaylistPicker(track)),
+            ("О треке", Resource.Drawable.ic_music_note, () =>
+            {
+                string details = $"{track.Artist} · {track.Album}\n{track.QualityBadge} · {FormatDuration(track.Duration)}";
+                if (track.FileSizeBytes > 0)
+                {
+                    details += $"\n{track.FileSizeBytes / 1048576d:0.0} МБ";
+                }
+                new MaterialAlertDialogBuilder(this).SetTitle(track.Title)!.SetMessage(details)!
+                    .SetPositiveButton(GetString(Resource.String.close), (_, _) => { })!.Show();
+            }),
+            ("Перейти к исполнителю", Resource.Drawable.ic_search, () => ShowRelatedTracks(track.Artist)),
+            ("Поделиться", Resource.Drawable.ic_link, () =>
+            {
+                string shareText = track.Section == MediaSection.YouTube
+                    ? $"https://youtu.be/{track.ExternalId}" : $"{track.Artist} — {track.Title}";
+                Intent send = new(Intent.ActionSend);
+                send.SetType("text/plain");
+                send.PutExtra(Intent.ExtraText, shareText);
+                StartActivity(Intent.CreateChooser(send, "Поделиться треком"));
+            })
+        ];
+        if (!string.IsNullOrWhiteSpace(track.Album))
+        {
+            actions.Add(("Перейти к альбому", Resource.Drawable.ic_music_note, () => ShowRelatedTracks(track.Album)));
+        }
         if (track.Section == MediaSection.Navidrome)
         {
-            if (!track.IsDownloadedLocally)
-                actions.Add(("⬇ Скачать офлайн (FLAC/Direct)", () => TriggerForceSingleTrackDownload(track)));
-            else
-                actions.Add(("⟳ Перекачать файл", () => TriggerForceSingleTrackDownload(track)));
-
-            actions.Add(("🗑 Удалить трек (локально и в Navidrome)", () => ConfirmDeleteNavidromeTrack(track)));
+            actions.Add((track.IsDownloadedLocally ? "Перекачать файл" : "Скачать офлайн",
+                Resource.Drawable.ic_download, () => TriggerForceSingleTrackDownload(track)));
+            actions.Add(("Удалить трек с устройства и сервера", Resource.Drawable.ic_trash, () => ConfirmDeleteNavidromeTrack(track)));
         }
-
-        if (track.Section == MediaSection.YouTube)
+        else
         {
             if (track.HasLocalVideo)
             {
-                actions.Add(("Оставить только звук (удалить видео)", () =>
+                actions.Add(("Оставить только звук", Resource.Drawable.ic_headphones, () =>
                 {
                     _svc.YouTube.StripVideoKeepAudioOnly(track.Id);
+                    _ytBrowserView.RefreshOfflineStatus();
                     RefreshAllUi(false);
                 }));
             }
-            actions.Add(("🗑 Удалить с устройства", () => ConfirmDeleteYouTubeTrack(track)));
+            actions.Add(("Удалить с устройства", Resource.Drawable.ic_trash, () => ConfirmDeleteYouTubeTrack(track)));
         }
+        ImageView cover = new(this)
+        {
+            Background = ObsidianColors.RoundedRect(ObsidianColors.BgElevated, Dp(8)),
+            ClipToOutline = true
+        };
+        _svc.CoverArt.BindToImageView(cover, track, Dp(64));
+        ObsidianUiFactory.ShowChoices(this, track.Title, actions.Select(a => a.Label).ToArray(), index => actions[index].Run(),
+            cover: cover, icons: actions.Select(a => a.Icon).ToArray());
+    }
 
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle(track.Title)!
-            .SetItems(actions.Select(a => a.Label).ToArray(), (_, e) => actions[e.Which].Run())!
-            .Show();
+    private void ShowRelatedTracks(string query)
+    {
+        SetFullPlayerExpanded(false);
+        OpenSectionOrSettingsTab(SectionToNavTab(_svc.Playback.ActiveSection));
+        _tabPager.AnimateToPage(0);
+        _filterIndex = 0;
+        ToggleSearchDrawer(true);
+        _searchBox.Text = query;
     }
 
     private void ConfirmDeleteNavidromeTrack(TrackDescriptor track)
     {
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Удалить трек навсегда?")!
+        new MaterialAlertDialogBuilder(this)
+            .SetTitle(GetString(Resource.String.delete_track))!
             .SetMessage($"«{track.Title}» будет удалён одновременно с телефона и с сервера Navidrome.")!
-            .SetPositiveButton("Удалить", (_, _) =>
+            .SetPositiveButton(GetString(Resource.String.delete), (_, _) =>
             {
                 ShowToast($"Удаление: {track.Title}...");
                 _ = Task.Run(async () =>
                 {
-                    _svc.Playback.RemoveTrackByIdFromQueue(track.Id);
                     string msg = await _svc.Navidrome.DeleteTrackLocallyAndOnServerAsync(track);
                     RunOnUiThread(() =>
                     {
@@ -2640,41 +2739,43 @@ public sealed class MainActivity : AppCompatActivity
                     });
                 });
             })!
-            .SetNegativeButton("Отмена", (_, _) => { })!
+            .SetNegativeButton(GetString(Resource.String.cancel), (_, _) => { })!
             .Show();
     }
 
     private void ConfirmDeleteYouTubeTrack(TrackDescriptor track)
     {
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Удалить ролик?")!
+        new MaterialAlertDialogBuilder(this)
+            .SetTitle(GetString(Resource.String.delete_video))!
             .SetMessage($"Удалить «{track.Title}» с устройства?")!
-            .SetPositiveButton("Удалить", (_, _) =>
+            .SetPositiveButton(GetString(Resource.String.delete), (_, _) =>
             {
-                _svc.Playback.RemoveTrackByIdFromQueue(track.Id);
                 _svc.YouTube.DeleteYouTubeItem(track.Id);
+                _ytBrowserView.RefreshOfflineStatus();
                 ShowToast($"Удалено: {track.Title}");
                 RefreshAllUi(false);
                 _settingsView.RefreshState();
             })!
-            .SetNegativeButton("Отмена", (_, _) => { })!
+            .SetNegativeButton(GetString(Resource.String.cancel), (_, _) => { })!
             .Show();
     }
 
-    private void ShowAddToPlaylistPicker(TrackDescriptor track)
+    private async void ShowAddToPlaylistPicker(TrackDescriptor track)
     {
-        var playlists = _svc.Database.GetPlaylists(track.Section);
+        IReadOnlyList<PlaylistSummary> playlists = await Task.Run(() => _svc.Database.GetPlaylists(track.Section));
+        if (IsDestroyed)
+        {
+            return;
+        }
         if (playlists.Count == 0)
         {
             ShowToast("Сначала создай плейлист во вкладке «Плейлисты»");
             return;
         }
 
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Добавить в плейлист")!
-            .SetItems(playlists.Select(p => p.Name).ToArray(), (_, e) =>
+        ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.add_to_playlist), playlists.Select(p => p.Name).ToArray(), index =>
             {
-                var chosen = playlists[e.Which];
+                var chosen = playlists[index];
                 _ = Task.Run(async () =>
                 {
                     if (track.Section == MediaSection.Navidrome)
@@ -2690,8 +2791,7 @@ public sealed class MainActivity : AppCompatActivity
                     }
                     RunOnUiThread(() => ShowToast($"Добавлено в «{chosen.Name}»"));
                 });
-            })!
-            .Show();
+            });
     }
 
     private void ShowPlaylistContextMenu(PlaylistSummary playlist)
@@ -2699,7 +2799,7 @@ public sealed class MainActivity : AppCompatActivity
         var actions = new List<(string Label, Action Run)>();
         if (playlist.Section == MediaSection.Navidrome)
         {
-            actions.Add(("⬇ Скачать весь плейлист офлайн", () =>
+            actions.Add(("Скачать весь плейлист офлайн", () =>
             {
                 _ = Task.Run(async () =>
                 {
@@ -2725,10 +2825,9 @@ public sealed class MainActivity : AppCompatActivity
             });
         }));
 
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle(playlist.Name)!
-            .SetItems(actions.Select(a => a.Label).ToArray(), (_, e) => actions[e.Which].Run())!
-            .Show();
+        ObsidianUiFactory.ShowChoices(this, playlist.Name, actions.Select(a => a.Label).ToArray(),
+            index => actions[index].Run(), icons: playlist.Section == MediaSection.Navidrome
+                ? [Resource.Drawable.ic_download, Resource.Drawable.ic_trash] : [Resource.Drawable.ic_trash]);
     }
 
     private void ShowPlaybackSpeedDialog()
@@ -2736,10 +2835,7 @@ public sealed class MainActivity : AppCompatActivity
         float[] speeds = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f };
         string[] labels = speeds.Select(s => MathF.Abs(s - 1f) < 0.01f ? "1.0x (Обычная · DSP Offload)" : $"{s:0.##}x").ToArray();
 
-        new AndroidX.AppCompat.App.AlertDialog.Builder(this)
-            .SetTitle("Скорость воспроизведения")!
-            .SetItems(labels, (_, e) => _svc.Playback.SetPlaybackSpeed(speeds[e.Which]))!
-            .Show();
+        ObsidianUiFactory.ShowChoices(this, GetString(Resource.String.speed), labels, index => _svc.Playback.SetPlaybackSpeed(speeds[index]));
     }
 
     private void ShowToast(string message)
@@ -2748,7 +2844,7 @@ public sealed class MainActivity : AppCompatActivity
         Color accent = ObsidianColors.ForSection(_svc.Playback.ActiveSection);
         _toastPill.Text = message;
         _toastPill.Background = ObsidianColors.RoundedRect(
-            Color.ParseColor("#F0131B28"),
+            ObsidianColors.Menu,
             Dp(12),
             ObsidianColors.WithAlpha(accent, 110),
             Math.Max(1, Dp(1)));
@@ -2807,7 +2903,7 @@ public sealed class MainActivity : AppCompatActivity
         {
             ObsidianUiFactory.StylePill(
                 chip,
-                elevated ? Color.ParseColor("#14FFFFFF") : ObsidianColors.BgChip,
+                elevated ? ObsidianColors.TintSoft : ObsidianColors.BgChip,
                 elevated ? ObsidianColors.TextPrimary : ObsidianColors.TextMuted,
                 cornerRadiusDp: 8f,
                 stroke: ObsidianColors.BorderSubtle,
@@ -2827,7 +2923,7 @@ public sealed class MainActivity : AppCompatActivity
     {
         ObsidianUiFactory.StylePill(
             pill,
-            active ? ObsidianColors.WithAlpha(accent, 52) : Color.ParseColor("#12FFFFFF"),
+            active ? ObsidianColors.WithAlpha(accent, 52) : ObsidianColors.TintSubtle,
             active ? accent : ObsidianColors.TextPrimary,
             cornerRadiusDp: 15f,
             stroke: active ? ObsidianColors.WithAlpha(accent, 120) : ObsidianColors.BorderSubtle,
@@ -2845,7 +2941,7 @@ public sealed class MainActivity : AppCompatActivity
         };
         tv.SetPadding(Dp(12), Dp(8), Dp(12), Dp(8));
         tv.Background = ObsidianColors.RoundedRect(
-            Color.ParseColor("#EE0F1621"),
+            ObsidianColors.FloatingPanel,
             Dp(18),
             ObsidianColors.BorderSubtle,
             Math.Max(1, Dp(1)));
@@ -2863,7 +2959,7 @@ public sealed class MainActivity : AppCompatActivity
         };
         tv.SetTextColor(ObsidianColors.TextPrimary);
         tv.SetPadding(Dp(8), Dp(3), Dp(8), Dp(3));
-        tv.Background = ObsidianColors.RoundedRect(Color.ParseColor("#D806090E"), Dp(12));
+        tv.Background = ObsidianColors.RoundedRect(ObsidianColors.Scrim, Dp(12));
         return tv;
     }
 
@@ -2878,7 +2974,6 @@ public sealed class MainActivity : AppCompatActivity
     private static string GetSectionDisplayName(MediaSection sec) => sec switch
     {
         MediaSection.Navidrome => "Navidrome",
-        MediaSection.LocalStorage => "Локальные",
         MediaSection.YouTube => "YouTube",
         _ => sec.ToString()
     };
@@ -2886,7 +2981,7 @@ public sealed class MainActivity : AppCompatActivity
     private float Density => ObsidianUiFactory.GetDensity(this);
     private int Dp(float value) => ObsidianUiFactory.Dp(this, value);
 
-    private static string FormatDuration(TimeSpan ts)
+    internal static string FormatDuration(TimeSpan ts)
         => ts.TotalHours >= 1.0
             ? $"{(int)ts.TotalHours}:{ts.Minutes:00}:{ts.Seconds:00}"
             : $"{(int)ts.TotalMinutes}:{ts.Seconds:00}";
@@ -2908,387 +3003,4 @@ public sealed class MainActivity : AppCompatActivity
         }
     }
 
-    // ── Obsidian Track & Playlist RecyclerView Adapter ───────────────────────
-    private sealed class TrackListAdapter : RecyclerView.Adapter
-    {
-        private const int ViewTypeHero = 0;
-        private const int ViewTypeTrack = 1;
-        private const int ViewTypePlaylist = 2;
-
-        private readonly Context _ctx;
-        private readonly ExonServiceContainer _svc;
-        private readonly bool _includeHeroCard;
-        private readonly Action _onHeroClicked;
-        private readonly Action<IReadOnlyList<TrackDescriptor>, int> _onTrackClicked;
-        private readonly Action<TrackDescriptor> _onTrackFavClicked;
-        private readonly Action<TrackDescriptor> _onTrackLongClicked;
-        private readonly Action<PlaylistSummary> _onPlaylistClicked;
-        private readonly Action<PlaylistSummary> _onPlaylistLongClicked;
-
-        private List<TrackDescriptor> _tracks = new();
-        private List<PlaylistSummary> _playlists = new();
-        private Dictionary<string, (long LastPositionMs, long DurationMs, bool IsFullyWatched)>? _ytProgress;
-        private bool _showingPlaylists;
-        private string? _activeTrackId;
-        private bool _isPlaying;
-        private MediaSection _section = MediaSection.Navidrome;
-        private Color _accent = ObsidianColors.AccentNavidrome;
-
-        public TrackListAdapter(
-            Context ctx,
-            ExonServiceContainer svc,
-            bool includeHeroCard,
-            Action onHeroClicked,
-            Action<IReadOnlyList<TrackDescriptor>, int> onTrackClicked,
-            Action<TrackDescriptor> onTrackFavClicked,
-            Action<TrackDescriptor> onTrackLongClicked,
-            Action<PlaylistSummary> onPlaylistClicked,
-            Action<PlaylistSummary> onPlaylistLongClicked)
-        {
-            _ctx = ctx;
-            _svc = svc;
-            _includeHeroCard = includeHeroCard;
-            _onHeroClicked = onHeroClicked;
-            _onTrackClicked = onTrackClicked;
-            _onTrackFavClicked = onTrackFavClicked;
-            _onTrackLongClicked = onTrackLongClicked;
-            _onPlaylistClicked = onPlaylistClicked;
-            _onPlaylistLongClicked = onPlaylistLongClicked;
-        }
-
-        private int HeroOffset => (!_showingPlaylists && _includeHeroCard) ? 1 : 0;
-
-        public override int ItemCount => _showingPlaylists
-            ? _playlists.Count
-            : _tracks.Count + HeroOffset;
-
-        public override int GetItemViewType(int position)
-        {
-            if (_showingPlaylists) return ViewTypePlaylist;
-            if (HeroOffset == 1 && position == 0) return ViewTypeHero;
-            return ViewTypeTrack;
-        }
-
-        public void BindTracks(
-            List<TrackDescriptor> tracks,
-            string? activeTrackId,
-            bool isPlaying,
-            MediaSection section,
-            Color accent,
-            Dictionary<string, (long LastPositionMs, long DurationMs, bool IsFullyWatched)>? ytProgress = null)
-        {
-            _showingPlaylists = false;
-            _tracks = tracks;
-            _activeTrackId = activeTrackId;
-            _isPlaying = isPlaying;
-            _section = section;
-            _accent = accent;
-            _ytProgress = ytProgress;
-            NotifyDataSetChanged();
-        }
-
-        public void BindPlaylists(List<PlaylistSummary> playlists, Color accent)
-        {
-            _showingPlaylists = true;
-            _playlists = playlists;
-            _accent = accent;
-            NotifyDataSetChanged();
-        }
-
-        public override RecyclerView.ViewHolder OnCreateViewHolder(ViewGroup parent, int viewType)
-        {
-            float d = _ctx.Resources?.DisplayMetrics?.Density ?? 2.75f;
-            int D(float v) => (int)MathF.Round(v * d);
-
-            if (viewType == ViewTypeHero)
-            {
-                var card = new LinearLayout(_ctx) { Orientation = Orientation.Horizontal, Clickable = true };
-                card.SetGravity(GravityFlags.CenterVertical);
-                card.SetPadding(D(14), D(13), D(14), D(13));
-                card.LayoutParameters = new RecyclerView.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
-                {
-                    LeftMargin = D(14),
-                    RightMargin = D(14),
-                    TopMargin = D(2),
-                    BottomMargin = D(8)
-                };
-
-                var col = new LinearLayout(_ctx) { Orientation = Orientation.Vertical };
-                var title = new TextView(_ctx) { TextSize = 14f, Typeface = Typeface.DefaultBold };
-                title.SetTextColor(ObsidianColors.TextPrimary);
-                var sub = new TextView(_ctx) { TextSize = 11.5f };
-                sub.SetTextColor(ObsidianColors.TextMuted);
-                col.AddView(title);
-                col.AddView(sub);
-
-                var btn = new FrameLayout(_ctx);
-                var ic = new ImageView(_ctx);
-                ic.SetScaleType(ImageView.ScaleType.FitCenter);
-                btn.AddView(ic, new FrameLayout.LayoutParams(D(18), D(18), GravityFlags.Center));
-
-                card.AddView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = D(10) });
-                card.AddView(btn, new LinearLayout.LayoutParams(D(38), D(38)));
-                card.Click += (_, _) => _onHeroClicked();
-
-                return new HeroHolder(card, title, sub, btn, ic);
-            }
-
-            var row = new LinearLayout(_ctx) { Orientation = Orientation.Horizontal };
-            row.SetGravity(GravityFlags.CenterVertical);
-            row.SetPadding(D(10), D(8), D(8), D(8));
-            row.LayoutParameters = new RecyclerView.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
-            {
-                LeftMargin = D(10),
-                RightMargin = D(10),
-                BottomMargin = D(2)
-            };
-
-            var coverHost = new FrameLayout(_ctx) { ClipToOutline = true };
-            var cover = new ImageView(_ctx);
-            cover.SetScaleType(ImageView.ScaleType.CenterCrop);
-            var fallbackIc = new ImageView(_ctx);
-            fallbackIc.SetScaleType(ImageView.ScaleType.FitCenter);
-            coverHost.AddView(fallbackIc, new FrameLayout.LayoutParams(D(18), D(18), GravityFlags.Center));
-            coverHost.AddView(cover, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
-
-            var textCol = new LinearLayout(_ctx) { Orientation = Orientation.Vertical };
-            var titleRow = new LinearLayout(_ctx) { Orientation = Orientation.Horizontal };
-            titleRow.SetGravity(GravityFlags.CenterVertical);
-
-            var eq = new EqualizerBarsView(_ctx) { Visibility = ViewStates.Gone };
-            var titleTv = new TextView(_ctx) { TextSize = 14f, Typeface = Typeface.DefaultBold };
-            titleTv.SetSingleLine(true);
-
-            titleRow.AddView(eq, new LinearLayout.LayoutParams(D(13), D(12)) { RightMargin = D(6) });
-            titleRow.AddView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
-
-            var subTv = new TextView(_ctx) { TextSize = 11.2f };
-            subTv.SetSingleLine(true);
-            subTv.SetTextColor(ObsidianColors.TextMuted);
-
-            textCol.AddView(titleRow);
-            textCol.AddView(subTv);
-
-            var badge = new TextView(_ctx) { TextSize = 10f, Typeface = Typeface.DefaultBold, Gravity = GravityFlags.Center };
-            badge.SetPadding(D(7), D(4), D(7), D(4));
-
-            var favHost = new FrameLayout(_ctx) { Clickable = true };
-            var favIv = new ImageView(_ctx);
-            favIv.SetScaleType(ImageView.ScaleType.FitCenter);
-            favHost.AddView(favIv, new FrameLayout.LayoutParams(D(17), D(17), GravityFlags.Center));
-
-            row.AddView(coverHost, new LinearLayout.LayoutParams(D(46), D(46)) { RightMargin = D(11) });
-            row.AddView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = D(6) });
-            row.AddView(badge, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { RightMargin = D(4) });
-            row.AddView(favHost, new LinearLayout.LayoutParams(D(32), D(32)));
-
-            return new RowHolder(row, coverHost, cover, fallbackIc, eq, titleTv, subTv, badge, favHost, favIv);
-        }
-
-        public override void OnBindViewHolder(RecyclerView.ViewHolder holder, int position)
-        {
-            float d = _ctx.Resources?.DisplayMetrics?.Density ?? 2.75f;
-            int D(float v) => (int)MathF.Round(v * d);
-
-            if (holder is HeroHolder hh)
-            {
-                var bg = new GradientDrawable(
-                    GradientDrawable.Orientation.TlBr,
-                    new[]
-                    {
-                        ObsidianColors.WithAlpha(_accent, 58).ToArgb(),
-                        Color.ParseColor("#0D131E").ToArgb()
-                    });
-                bg.SetCornerRadius(D(16));
-                bg.SetStroke(Math.Max(1, D(1)), ObsidianColors.WithAlpha(_accent, 88));
-                hh.Card.Background = bg;
-
-                hh.Title.Text = _section switch
-                {
-                    MediaSection.Navidrome => "Умная волна · 128D",
-                    MediaSection.LocalStorage => "Волна по локальным папкам",
-                    MediaSection.YouTube => "Встроенный браузер YouTube",
-                    _ => "Умная волна"
-                };
-                hh.Sub.Text = _section switch
-                {
-                    MediaSection.Navidrome => "SIMD-подбор по звуку, BPM и твоим лайкам",
-                    MediaSection.LocalStorage => "Локальная вейвформа и ReplayGain без сети",
-                    MediaSection.YouTube => "Открой ролик и скачай 1080p или только звук",
-                    _ => string.Empty
-                };
-
-                hh.Btn.Background = ObsidianColors.Circle(_accent);
-                hh.Icon.SetImageResource(_section == MediaSection.YouTube ? Resource.Drawable.ic_globe : Resource.Drawable.ic_sparkles);
-                hh.Icon.SetColorFilter(ObsidianColors.BgCanvas, PorterDuff.Mode.SrcIn);
-                return;
-            }
-
-            var h = (RowHolder)holder;
-
-            if (_showingPlaylists)
-            {
-                var pl = _playlists[position];
-                h.Root.Background = ObsidianColors.RoundedRect(ObsidianColors.BgCanvas, D(13));
-                h.CoverHost.Background = ObsidianColors.RoundedRect(ObsidianColors.WithAlpha(_accent, 42), D(10));
-                h.Cover.SetImageBitmap(null);
-                h.FallbackIcon.Visibility = ViewStates.Visible;
-                h.FallbackIcon.SetImageResource(Resource.Drawable.ic_playlist);
-                h.FallbackIcon.SetColorFilter(_accent, PorterDuff.Mode.SrcIn);
-
-                h.Eq.Visibility = ViewStates.Gone;
-                h.FavHost.Visibility = ViewStates.Gone;
-                h.Title.Text = pl.Name;
-                h.Title.SetTextColor(ObsidianColors.TextPrimary);
-                h.Subtitle.Text = $"{pl.TrackCount} треков · {FormatDuration(pl.TotalDuration)}";
-
-                h.Badge.Text = "Открыть →";
-                h.Badge.SetTextColor(ObsidianColors.TextMuted);
-                h.Badge.Background = ObsidianColors.RoundedRect(Color.ParseColor("#12FFFFFF"), D(7));
-
-                h.Root.Click -= h.RowClickHandler;
-                h.RowClickHandler = (_, _) => _onPlaylistClicked(pl);
-                h.Root.Click += h.RowClickHandler;
-
-                h.Root.LongClick -= h.RowLongClickHandler;
-                h.RowLongClickHandler = (_, e) => { _onPlaylistLongClicked(pl); e.Handled = true; };
-                h.Root.LongClick += h.RowLongClickHandler;
-                return;
-            }
-
-            int trackIdx = position - HeroOffset;
-            var tr = _tracks[trackIdx];
-            bool isCurrent = tr.Id == _activeTrackId;
-            bool isDownloading = _svc.Navidrome.IsTrackDownloading(tr.Id);
-
-            h.Root.Background = ObsidianColors.RoundedRect(
-                isCurrent ? ObsidianColors.WithAlpha(_accent, 28) : ObsidianColors.BgCanvas,
-                D(13));
-
-            h.CoverHost.Background = ObsidianColors.RoundedRect(ObsidianColors.BgElevated, D(10));
-            h.FallbackIcon.Visibility = ViewStates.Visible;
-            h.FallbackIcon.SetImageResource(Resource.Drawable.ic_sparkles);
-            h.FallbackIcon.SetColorFilter(ObsidianColors.TextDim, PorterDuff.Mode.SrcIn);
-            _svc.CoverArt.BindToImageView(h.Cover, tr, D(56));
-
-            h.Eq.Visibility = isCurrent ? ViewStates.Visible : ViewStates.Gone;
-            if (isCurrent)
-                h.Eq.Configure(_accent, _isPlaying);
-
-            h.Title.Text = tr.Title;
-            h.Title.SetTextColor(isCurrent ? _accent : ObsidianColors.TextPrimary);
-
-            string ytTimelineSuffix = string.Empty;
-            if (_section == MediaSection.YouTube && _ytProgress is not null && _ytProgress.TryGetValue(tr.Id, out var prog))
-            {
-                if (prog.IsFullyWatched)
-                    ytTimelineSuffix = " · ✓ Просмотрено";
-                else if (prog.LastPositionMs > 3_000)
-                    ytTimelineSuffix = $" · ⏱ {FormatDuration(TimeSpan.FromMilliseconds(prog.LastPositionMs))}";
-            }
-            h.Subtitle.Text = $"{tr.Artist} · {tr.QualityBadge} · ▶ {tr.PlayCount} · {FormatDuration(tr.Duration)}{ytTimelineSuffix}";
-
-            if (isDownloading)
-            {
-                h.Badge.Text = "⬇ ...";
-                h.Badge.SetTextColor(_accent);
-                h.Badge.Background = ObsidianColors.RoundedRect(ObsidianColors.WithAlpha(_accent, 42), D(7));
-            }
-            else if (tr.IsDownloadedLocally)
-            {
-                h.Badge.Text = "✓";
-                h.Badge.SetTextColor(ObsidianColors.OfflineGreenText);
-                h.Badge.Background = ObsidianColors.RoundedRect(ObsidianColors.OfflineGreenBg, D(7));
-            }
-            else
-            {
-                h.Badge.Text = "Облако";
-                h.Badge.SetTextColor(ObsidianColors.TextMuted);
-                h.Badge.Background = ObsidianColors.RoundedRect(Color.ParseColor("#12FFFFFF"), D(7));
-            }
-
-            h.FavHost.Visibility = ViewStates.Visible;
-            h.FavIcon.SetImageResource(tr.IsFavorite ? Resource.Drawable.ic_heart_filled : Resource.Drawable.ic_heart_outline);
-            h.FavIcon.SetColorFilter(tr.IsFavorite ? ObsidianColors.HeartRose : ObsidianColors.TextDim, PorterDuff.Mode.SrcIn);
-
-            h.Root.Click -= h.RowClickHandler;
-            int capturedIdx = trackIdx;
-            h.RowClickHandler = (_, _) => _onTrackClicked(_tracks, capturedIdx);
-            h.Root.Click += h.RowClickHandler;
-
-            h.Root.LongClick -= h.RowLongClickHandler;
-            h.RowLongClickHandler = (_, e) => { _onTrackLongClicked(tr); e.Handled = true; };
-            h.Root.LongClick += h.RowLongClickHandler;
-
-            h.Badge.Click -= h.BadgeClickHandler;
-            h.BadgeClickHandler = (_, _) => _onTrackLongClicked(tr);
-            h.Badge.Click += h.BadgeClickHandler;
-
-            h.FavHost.Click -= h.FavClickHandler;
-            h.FavClickHandler = (_, _) => _onTrackFavClicked(tr);
-            h.FavHost.Click += h.FavClickHandler;
-        }
-
-        private sealed class HeroHolder : RecyclerView.ViewHolder
-        {
-            public LinearLayout Card { get; }
-            public TextView Title { get; }
-            public TextView Sub { get; }
-            public FrameLayout Btn { get; }
-            public ImageView Icon { get; }
-
-            public HeroHolder(LinearLayout card, TextView title, TextView sub, FrameLayout btn, ImageView icon)
-                : base(card)
-            {
-                Card = card;
-                Title = title;
-                Sub = sub;
-                Btn = btn;
-                Icon = icon;
-            }
-        }
-
-        private sealed class RowHolder : RecyclerView.ViewHolder
-        {
-            public LinearLayout Root { get; }
-            public FrameLayout CoverHost { get; }
-            public ImageView Cover { get; }
-            public ImageView FallbackIcon { get; }
-            public EqualizerBarsView Eq { get; }
-            public TextView Title { get; }
-            public TextView Subtitle { get; }
-            public TextView Badge { get; }
-            public FrameLayout FavHost { get; }
-            public ImageView FavIcon { get; }
-            public EventHandler? RowClickHandler { get; set; }
-            public EventHandler<View.LongClickEventArgs>? RowLongClickHandler { get; set; }
-            public EventHandler? BadgeClickHandler { get; set; }
-            public EventHandler? FavClickHandler { get; set; }
-
-            public RowHolder(
-                LinearLayout root,
-                FrameLayout coverHost,
-                ImageView cover,
-                ImageView fallbackIcon,
-                EqualizerBarsView eq,
-                TextView title,
-                TextView sub,
-                TextView badge,
-                FrameLayout favHost,
-                ImageView favIcon)
-                : base(root)
-            {
-                Root = root;
-                CoverHost = coverHost;
-                Cover = cover;
-                FallbackIcon = fallbackIcon;
-                Eq = eq;
-                Title = title;
-                Subtitle = sub;
-                Badge = badge;
-                FavHost = favHost;
-                FavIcon = favIcon;
-            }
-        }
-    }
 }

@@ -35,6 +35,7 @@ public sealed class ObsidianQueueView : LinearLayout
 
     private bool _showCoefficients = true;
 
+    public event Action<int, int>? MoveRequested;
     public event Action? CloseRequested;
     public event Action? AddTrackRequested;
     public event Action<int>? QueueItemClicked;
@@ -45,7 +46,7 @@ public sealed class ObsidianQueueView : LinearLayout
         _svc = svc;
         _density = context.Resources?.DisplayMetrics?.Density ?? 2.75f;
         Orientation = Orientation.Vertical;
-        SetBackgroundColor(Color.ParseColor("#F8070B11"));
+        SetBackgroundColor(ObsidianColors.QueueSurface);
         Clickable = true;
 
         // 1. Header Row
@@ -58,7 +59,7 @@ public sealed class ObsidianQueueView : LinearLayout
             Resource.Drawable.ic_chevron_down,
             visualSizeDp: 34,
             iconSizeDp: 18,
-            fill: Color.ParseColor("#12FFFFFF"),
+            fill: ObsidianColors.TintSubtle,
             stroke: ObsidianColors.BorderSubtle,
             strokeWidthPx: Math.Max(1, Dp(1)),
             contentDescription: "Закрыть очередь");
@@ -84,6 +85,17 @@ public sealed class ObsidianQueueView : LinearLayout
 
         header.AddView(btnBack, new LayoutParams(backTouchPx, backTouchPx) { RightMargin = Dp(4) });
         header.AddView(_titleLabel, new LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        (FrameLayout clear, _, int size) = ObsidianUiFactory.CreateCircleIconButton(context, Resource.Drawable.ic_trash,
+            34, 18, ObsidianColors.BgSurface, ObsidianColors.BorderSubtle, Dp(1), contentDescription: "Очистить очередь");
+        clear.Click += (_, _) => ObsidianUiFactory.ShowChoices(context, "Очистить очередь?", ["Очистить", "Отмена"], index =>
+        {
+            if (index == 0)
+            {
+                _svc.Playback.ClearQueue();
+                CloseRequested?.Invoke();
+            }
+        });
+        header.AddView(clear, new LayoutParams(size, size));
         header.AddView(_btnToggleCoeffs, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)) { RightMargin = Dp(6) });
         header.AddView(_btnAddTrack, new LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(48)));
         AddView(header, new LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
@@ -123,7 +135,26 @@ public sealed class ObsidianQueueView : LinearLayout
             onClicked: pos => QueueItemClicked?.Invoke(pos),
             onRemove: pos => QueueItemRemoveClicked?.Invoke(pos));
         _recycler.SetAdapter(_adapter);
+        new ItemTouchHelper(new QueueDrag(this)).AttachToRecyclerView(_recycler);
         AddView(_recycler, new LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
+    }
+
+    private sealed class QueueDrag(ObsidianQueueView owner) : ItemTouchHelper.SimpleCallback(ItemTouchHelper.Up | ItemTouchHelper.Down, 0)
+    {
+        public override bool OnMove(RecyclerView recyclerView, RecyclerView.ViewHolder viewHolder, RecyclerView.ViewHolder target)
+        {
+            int from = viewHolder.BindingAdapterPosition;
+            int to = target.BindingAdapterPosition;
+            if (from < 0 || to < 0 || from == to)
+            {
+                return false;
+            }
+            owner.MoveRequested?.Invoke(from, to);
+            owner.RefreshQueue();
+            return true;
+        }
+
+        public override void OnSwiped(RecyclerView.ViewHolder viewHolder, int direction) { }
     }
 
     public void ApplySafeAreaPadding(int topPx, int bottomPx)
@@ -167,7 +198,7 @@ public sealed class ObsidianQueueView : LinearLayout
         _btnToggleCoeffs.Visibility = sec == MediaSection.Navidrome ? ViewStates.Visible : ViewStates.Gone;
         ObsidianUiFactory.StylePill(
             _btnToggleCoeffs,
-            _showCoefficients ? ObsidianColors.WithAlpha(accent, 48) : Color.ParseColor("#14FFFFFF"),
+            _showCoefficients ? ObsidianColors.WithAlpha(accent, 48) : ObsidianColors.TintSoft,
             _showCoefficients ? accent : ObsidianColors.TextMuted,
             cornerRadiusDp: 15f,
             stroke: _showCoefficients ? ObsidianColors.WithAlpha(accent, 120) : ObsidianColors.BorderSubtle,
@@ -229,7 +260,7 @@ public sealed class ObsidianQueueView : LinearLayout
         tv.SetSingleLine(true);
         tv.SetTextColor(fg);
         tv.SetPadding(Dp(8), Dp(4), Dp(8), Dp(4));
-        tv.Background = ObsidianColors.RoundedRect(Color.ParseColor("#12FFFFFF"), Dp(8));
+        tv.Background = ObsidianColors.RoundedRect(ObsidianColors.TintSubtle, Dp(8));
         return tv;
     }
 
@@ -321,26 +352,23 @@ public sealed class ObsidianQueueView : LinearLayout
             var textCol = new LinearLayout(_ctx) { Orientation = Orientation.Vertical };
             var title = new TextView(_ctx) { TextSize = 13.5f, Typeface = Typeface.DefaultBold };
             title.SetSingleLine(true);
+            title.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
             var artist = new TextView(_ctx) { TextSize = 11f };
             artist.SetSingleLine(true);
+            artist.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
             artist.SetTextColor(ObsidianColors.TextMuted);
             textCol.AddView(title);
             textCol.AddView(artist);
 
-            var btnRemove = new TextView(_ctx)
+            ImageView btnRemove = new(_ctx)
             {
-                Text = "✕",
-                TextSize = 14f,
-                Typeface = Typeface.DefaultBold,
-                Gravity = GravityFlags.Center,
                 Clickable = true,
                 Focusable = true,
                 ContentDescription = "Удалить трек из очереди",
                 Background = ObsidianUiFactory.WithRipple(null)
             };
-            btnRemove.SetMinimumWidth(D(48));
-            btnRemove.SetMinimumHeight(D(48));
-            btnRemove.SetTextColor(ObsidianColors.TextDim);
+            btnRemove.SetPadding(D(14), D(14), D(14), D(14));
+            btnRemove.SetImageResource(Resource.Drawable.ic_close);
 
             top.AddView(idxTv, new LinearLayout.LayoutParams(D(24), ViewGroup.LayoutParams.WrapContent) { RightMargin = D(4) });
             top.AddView(eq, new LinearLayout.LayoutParams(D(13), D(12)) { RightMargin = D(6) });
@@ -375,7 +403,7 @@ public sealed class ObsidianQueueView : LinearLayout
 
             h.Root.Background = isCurrent
                 ? ObsidianColors.RoundedRect(ObsidianColors.WithAlpha(_accent, 34), D(12), ObsidianColors.WithAlpha(_accent, 110), Math.Max(1, D(1)))
-                : ObsidianColors.RoundedRect(Color.ParseColor("#0E141E"), D(12));
+                : ObsidianColors.RoundedRect(ObsidianColors.BgSurface, D(12));
             h.Root.Alpha = isPast ? 0.55f : 1.0f;
 
             h.Index.Visibility = isCurrent ? ViewStates.Gone : ViewStates.Visible;
@@ -400,7 +428,9 @@ public sealed class ObsidianQueueView : LinearLayout
             else if (isCurrent)
             {
                 h.Coeff.Visibility = ViewStates.Visible;
-                h.Coeff.Text = "▶ Сейчас играет (нажатие на другой трек перестроит умную очередь)";
+                h.Coeff.Text = _svc.Playback.IsSmartOrderEnabled && tr.Section == MediaSection.Navidrome
+                    ? "Сейчас играет · Выбор трека изменит умную очередь"
+                    : "Сейчас играет";
                 h.Coeff.SetTextColor(_accent);
             }
             else
@@ -498,11 +528,11 @@ public sealed class ObsidianQueueView : LinearLayout
             public TextView Title { get; }
             public TextView Artist { get; }
             public TextView Coeff { get; }
-            public TextView RemoveBtn { get; }
+            public ImageView RemoveBtn { get; }
             public EventHandler? ClickHandler { get; set; }
             public EventHandler? RemoveHandler { get; set; }
 
-            public Holder(LinearLayout root, TextView idx, EqualizerBarsView eq, ImageView cov, TextView title, TextView artist, TextView coeff, TextView rm)
+            public Holder(LinearLayout root, TextView idx, EqualizerBarsView eq, ImageView cov, TextView title, TextView artist, TextView coeff, ImageView rm)
                 : base(root)
             {
                 Root = root;

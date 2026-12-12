@@ -1,10 +1,13 @@
 using System;
 using Android.Content;
-using Android.Content.Res;
+using ColorStateList = Android.Content.Res.ColorStateList;
 using Android.Graphics;
 using Android.Graphics.Drawables;
 using Android.Views;
 using Android.Widget;
+using Android.Views.Animations;
+using AndroidX.Core.Widget;
+using Google.Android.Material.BottomSheet;
 
 namespace Exon.Android.UI.Obsidian;
 
@@ -27,7 +30,7 @@ public static class ObsidianUiFactory
 
     public static Drawable WithRipple(Drawable? content, Color? rippleColor = null)
     {
-        ColorStateList colors = ColorStateList.ValueOf(rippleColor ?? Color.ParseColor("#33FFFFFF"));
+        ColorStateList colors = ColorStateList.ValueOf(rippleColor ?? ObsidianColors.TintMedium);
         return content is null
             ? new RippleDrawable(colors, null, new ColorDrawable(Color.White))
             : new RippleDrawable(colors, content, null);
@@ -50,7 +53,7 @@ public static class ObsidianUiFactory
         int iconPx = Dp(context, iconSizeDp);
 
         GradientDrawable circle = ObsidianColors.Circle(
-            fill ?? Color.ParseColor("#0EFFFFFF"),
+            fill ?? ObsidianColors.TintFaint,
             stroke,
             strokeWidthPx);
         Drawable bg = WrapWithInsetAndRipple(circle, touchPx, touchPx, visualPx, visualPx);
@@ -146,10 +149,101 @@ public static class ObsidianUiFactory
             Tag = insetY
         };
         tv.SetSingleLine(true);
+        tv.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         tv.SetMinimumWidth(touchWidthPx);
         tv.SetMinimumHeight(touchHeightPx);
         tv.SetPadding(padH, insetY, padH, insetY);
         return tv;
+    }
+
+    public static void AttachSpringPress(View button, bool pulse = false)
+    {
+        const float PRESSED_SCALE = 0.93f;
+        const float PULSE_SCALE = 1.25f;
+        const int PRESS_MS = 90;
+        const int RELEASE_MS = 240;
+        button.Touch += (_, args) =>
+        {
+            args.Handled = false;
+            switch (args.Event?.ActionMasked)
+            {
+                case MotionEventActions.Down:
+                    button.Animate()!.ScaleX(PRESSED_SCALE).ScaleY(PRESSED_SCALE)
+                        .SetInterpolator(new DecelerateInterpolator()).SetDuration(PRESS_MS).Start();
+                    break;
+                case MotionEventActions.Up:
+                case MotionEventActions.Cancel:
+                    if (args.Event.ActionMasked == MotionEventActions.Up)
+                    {
+                        button.PerformHapticFeedback(FeedbackConstants.ClockTick);
+                        if (pulse)
+                        {
+                            button.ScaleX = button.ScaleY = PULSE_SCALE;
+                        }
+                    }
+                    button.Animate()!.ScaleX(1f).ScaleY(1f)
+                        .SetInterpolator(new OvershootInterpolator()).SetDuration(RELEASE_MS).Start();
+                    break;
+            }
+        };
+    }
+
+    public static void ShowChoices(Context context, string title, IReadOnlyList<string> choices,
+        Action<int> onSelect, Action? onDismiss = null, ImageView? cover = null, IReadOnlyList<int>? icons = null)
+    {
+        BottomSheetDialog sheet = new(context);
+        NestedScrollView scroll = new(context);
+        LinearLayout body = new(context) { Orientation = Orientation.Vertical };
+        int gap = Dp(context, 16);
+        int target = Dp(context, MinTouchTargetDp);
+        body.SetPadding(gap, gap, gap, gap);
+        LinearLayout header = new(context) { Orientation = Orientation.Horizontal };
+        header.SetGravity(GravityFlags.CenterVertical);
+        if (cover is not null)
+        {
+            header.AddView(cover, new LinearLayout.LayoutParams(target, target) { RightMargin = gap });
+        }
+        TextView heading = new(context)
+        {
+            Text = title,
+            TextSize = 18f,
+            Typeface = Typeface.DefaultBold,
+            Gravity = GravityFlags.CenterVertical,
+            Ellipsize = global::Android.Text.TextUtils.TruncateAt.End
+        };
+        heading.SetMaxLines(2);
+        heading.SetTextColor(ObsidianColors.TextPrimary);
+        header.AddView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        body.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, target) { BottomMargin = gap });
+        for (int i = 0; i < choices.Count; i++)
+        {
+            int index = i;
+            TextView row = new(context)
+            {
+                Text = choices[index],
+                TextSize = 15f,
+                Gravity = GravityFlags.CenterVertical,
+                Focusable = true,
+                Background = WithRipple(null),
+                CompoundDrawablePadding = gap
+            };
+            row.SetTextColor(ObsidianColors.TextPrimary);
+            row.SetMinimumHeight(target);
+            if (icons is not null)
+            {
+                row.SetCompoundDrawablesRelativeWithIntrinsicBounds(icons[index], 0, 0, 0);
+            }
+            row.Click += (_, _) =>
+            {
+                onSelect(index);
+                sheet.Dismiss();
+            };
+            body.AddView(row);
+        }
+        scroll.AddView(body);
+        sheet.SetContentView(scroll);
+        sheet.DismissEvent += (_, _) => onDismiss?.Invoke();
+        sheet.Show();
     }
 
     public static void StylePill(

@@ -4,8 +4,13 @@ music.funandchecks.ru {
     encode zstd gzip
 
     handle_path /exon/* {
-        request_body {
+        @admin path /api/v1/admin/profiles
+        @client not path /api/v1/admin/profiles
+        request_body @admin {
             max_size 64MB
+        }
+        request_body @client {
+            max_size 256KB
         }
         reverse_proxy exon-companion:5180
     }

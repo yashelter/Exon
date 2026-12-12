@@ -68,50 +68,53 @@ public static class YouTubeCookieFormatter
         return hasApiSid && hasSid;
     }
 
-    public static List<Cookie> ToNetCookies(IReadOnlyDictionary<string, string> cookies)
+    public static IReadOnlyList<Cookie> ToNetCookies(IEnumerable<(string Host, string? Header)> headers)
     {
-        List<Cookie> result = new(cookies.Count);
-        foreach (KeyValuePair<string, string> pair in cookies)
+        List<Cookie> result = [];
+        HashSet<(string Domain, string Name)> seen = [];
+        foreach ((string host, string? header) in headers)
         {
-            try
+            if (host is not ("m.youtube.com" or "www.youtube.com" or "youtube.com"))
             {
-                result.Add(new Cookie(pair.Key, pair.Value, "/", ".youtube.com"));
+                continue;
             }
-            catch
+            foreach ((string name, string value) in ParseCookieHeaders([header]))
             {
-                // Skip individual cookies rejected by System.Net.Cookie validation.
+                string domain = name.StartsWith("__Host-", StringComparison.Ordinal) ? host : ".youtube.com";
+                if (seen.Add((domain, name)))
+                {
+                    try
+                    {
+                        result.Add(new Cookie(name, value, "/", domain) { Secure = true });
+                    }
+                    catch (CookieException)
+                    {
+                        seen.Remove((domain, name));
+                    }
+                }
             }
         }
         return result;
     }
 
-    public static string FormatNetscapeFile(
-        IReadOnlyDictionary<string, string> cookies,
-        DateTimeOffset? now = null)
+    public static string FormatNetscapeFile(IReadOnlyCollection<Cookie> cookies, DateTimeOffset? now = null)
     {
         long expiry = (now ?? DateTimeOffset.UtcNow).AddDays(30).ToUnixTimeSeconds();
         string expiryText = expiry.ToString(CultureInfo.InvariantCulture);
-
         StringBuilder sb = new(Math.Max(128, cookies.Count * 80));
         sb.Append("# Netscape HTTP Cookie File\n");
-        foreach (KeyValuePair<string, string> pair in cookies)
+        foreach (Cookie cookie in cookies)
         {
-            if (string.IsNullOrEmpty(pair.Key)
-                || ContainsControlOrTab(pair.Key)
-                || ContainsControlOrTab(pair.Value))
+            if (ContainsControlOrTab(cookie.Name) || ContainsControlOrTab(cookie.Value) || ContainsControlOrTab(cookie.Domain))
             {
                 continue;
             }
-
-            bool hostOnly = pair.Key.StartsWith("__Host-", StringComparison.Ordinal);
-            string domain = hostOnly ? "www.youtube.com" : ".youtube.com";
-            string includeSubdomains = hostOnly ? "FALSE" : "TRUE";
-            sb.Append(domain).Append('\t')
-                .Append(includeSubdomains).Append('\t')
+            sb.Append(cookie.Domain).Append('\t')
+                .Append(cookie.Domain.StartsWith('.') ? "TRUE" : "FALSE").Append('\t')
                 .Append("/\tTRUE\t")
                 .Append(expiryText).Append('\t')
-                .Append(pair.Key).Append('\t')
-                .Append(pair.Value).Append('\n');
+                .Append(cookie.Name).Append('\t')
+                .Append(cookie.Value).Append('\n');
         }
         return sb.ToString();
     }

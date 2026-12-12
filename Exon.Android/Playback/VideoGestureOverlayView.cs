@@ -46,6 +46,7 @@ public sealed class VideoGestureOverlayView : FrameLayout
     private int _streakSide;
     private bool _inSeekStreak;
 
+    public Func<int>? BottomInset { get; set; }
     public bool IsLocked { get; set; }
 
     public event Action? SingleTap;
@@ -114,7 +115,7 @@ public sealed class VideoGestureOverlayView : FrameLayout
                 _pinchHandled = false;
                 _pinchScaleAccum = 1f;
                 _dragMode = DragMode.None;
-                _ignoreVerticalEdge = _downY < _edgeGuardPx || _downY > Math.Max(_edgeGuardPx, Height - _edgeGuardPx);
+                _ignoreVerticalEdge = _downY < _edgeGuardPx || _downY > Math.Max(_edgeGuardPx, Height - Math.Max(_edgeGuardPx, BottomInset?.Invoke() ?? 0));
 
                 _handler.RemoveCallbacks(_longPressAction);
                 if (!IsLocked)
@@ -132,6 +133,10 @@ public sealed class VideoGestureOverlayView : FrameLayout
                 if (!_movedPastSlop && (MathF.Abs(dx) > _touchSlop || MathF.Abs(dy) > _touchSlop))
                 {
                     _movedPastSlop = true;
+                    if (IsLocked)
+                    {
+                        SingleTap?.Invoke();
+                    }
                     _handler.RemoveCallbacks(_longPressAction);
                 }
 

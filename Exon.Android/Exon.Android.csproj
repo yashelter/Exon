@@ -20,6 +20,7 @@
   </ItemGroup>
   <ItemGroup>
     <AndroidMavenLibrary Include="io.github.junkfood02.youtubedl-android:library" Version="0.18.1" />
+    <AndroidMavenLibrary Include="io.github.junkfood02.youtubedl-android:ffmpeg" Version="0.18.1" />
     <AndroidMavenLibrary Include="io.github.junkfood02.youtubedl-android:aria2c" Version="0.18.1" />
     <AndroidMavenLibrary Include="io.github.junkfood02.youtubedl-android:common" Version="0.18.1" Bind="false" />
     <AndroidMavenLibrary Include="com.fasterxml.jackson.core:jackson-databind" Version="2.18.3" Bind="false" />

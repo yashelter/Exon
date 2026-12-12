@@ -1,4 +1,6 @@
 using Android.App;
+using Android.OS;
+using AndroidX.Media3.Common;
 using Android.Content;
 using Android.Content.PM;
 using AndroidX.Concurrent.Futures;
@@ -22,7 +24,57 @@ namespace Exon.Android.Playback;
 })]
 public sealed class ExonMediaSessionService : MediaSessionService
 {
+    private const string FAVORITE = "com.exon.player.favorite";
+    private static SessionCommand FavoriteCommand => new(FAVORITE, Bundle.Empty!);
     private MediaSession? _mediaSession;
+    private ExonPlaybackController _playback = null!;
+    private bool? _favorite;
+
+    private void UpdateFavorite()
+    {
+        bool favorite = _playback.CurrentTrack?.IsFavorite == true;
+        if (_favorite == favorite || _mediaSession is null)
+        {
+            return;
+        }
+        _favorite = favorite;
+        CommandButton button = new CommandButton.Builder(favorite ? CommandButton.IconHeartFilled : CommandButton.IconHeartUnfilled)
+            .SetDisplayName(favorite ? "Убрать из избранного" : "В избранное")!
+            .SetSessionCommand(FavoriteCommand)!
+            .Build()!;
+        _mediaSession.SetMediaButtonPreferences([button]);
+    }
+
+    private sealed class SessionPlayer(ExonPlaybackController playback) : ForwardingPlayer(playback.Player)
+    {
+        public override void SeekToNext() => playback.SkipNext();
+        public override void SeekToNextMediaItem() => playback.SkipNext();
+        public override void SeekToPrevious() => playback.SkipPrevious();
+        public override void SeekToPreviousMediaItem() => playback.SkipPrevious();
+        public override void SeekTo(long positionMs) => playback.SeekTo(positionMs);
+        public override void SeekTo(int index, long positionMs)
+        {
+            if (index != playback.GetCurrentQueueIndex())
+            {
+                playback.JumpToQueueIndex(index);
+            }
+            if (positionMs >= 0)
+            {
+                playback.SeekTo(positionMs);
+            }
+        }
+
+        public override void SetMediaItems(IList<MediaItem>? items, int index, long positionMs)
+            => playback.SetSessionItems(items ?? [], index, positionMs);
+
+        public override void Play()
+        {
+            if (!playback.Player.PlayWhenReady || playback.Player.PlaybackState == 4)
+            {
+                playback.TogglePlayPause();
+            }
+        }
+    }
 
     public override void OnCreate()
     {
@@ -40,14 +92,17 @@ public sealed class ExonMediaSessionService : MediaSessionService
             openAppIntent,
             PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
 
-        var sessionBuilder = new MediaSession.Builder(this, ExonApp.Services.Playback.Player)
-            .SetCallback(new SessionCallback())!;
+        _playback = ExonApp.Services.Playback;
+        MediaSession.Builder sessionBuilder = new MediaSession.Builder(this, new SessionPlayer(_playback))
+            .SetCallback(new SessionCallback(_playback))!;
         if (pendingActivity is not null)
         {
             sessionBuilder.SetSessionActivity(pendingActivity);
         }
 
         _mediaSession = sessionBuilder.Build();
+        _playback.StateChanged += UpdateFavorite;
+        UpdateFavorite();
     }
 
     public override MediaSession? OnGetSession(MediaSession.ControllerInfo? controllerInfo)
@@ -78,11 +133,39 @@ public sealed class ExonMediaSessionService : MediaSessionService
             try { _mediaSession.Release(); } catch { }
             _mediaSession = null;
         }
+        _playback.StateChanged -= UpdateFavorite;
         base.OnDestroy();
     }
 
-    private sealed class SessionCallback : Java.Lang.Object, MediaSession.ICallback
+    private sealed class SessionCallback(ExonPlaybackController playback) : Java.Lang.Object, MediaSession.ICallback
     {
+        public MediaSession.ConnectionResult OnConnect(MediaSession? session, MediaSession.ControllerInfo? controller)
+        {
+            SessionCommands commands = MediaSession.ConnectionResult.DefaultSessionCommands!.BuildUpon()!
+                .Add(FavoriteCommand)!.Build()!;
+            return new MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                .SetAvailableSessionCommands(commands)!.Build()!;
+        }
+
+        public IListenableFuture OnCustomCommand(MediaSession? session, MediaSession.ControllerInfo? controller, SessionCommand? command, Bundle? args)
+        {
+            bool allowed = command?.CustomAction == FAVORITE && controller?.IsTrusted == true && playback.CurrentTrack is not null;
+            if (allowed)
+            {
+                _ = playback.ToggleCurrentFavoriteAsync();
+            }
+            return CallbackToFutureAdapter.GetFuture(new CommandResolver(allowed))!;
+        }
+
+        private sealed class CommandResolver(bool success) : Java.Lang.Object, CallbackToFutureAdapter.IResolver
+        {
+            public Java.Lang.Object? AttachCompleter(CallbackToFutureAdapter.Completer? completer)
+            {
+                completer?.Set(new SessionResult(success ? SessionResult.ResultSuccess : SessionResult.ResultErrorNotSupported));
+                return null;
+            }
+        }
+
         public IListenableFuture OnPlaybackResumption(
             MediaSession? mediaSession,
             MediaSession.ControllerInfo? controller)
@@ -94,14 +177,14 @@ public sealed class ExonMediaSessionService : MediaSessionService
             bool isForPlayback)
             => CreateResumptionFuture();
 
-        private static IListenableFuture CreateResumptionFuture()
+        private IListenableFuture CreateResumptionFuture()
         {
-            using var resolver = new ResumptionResolver();
+            using var resolver = new ResumptionResolver(playback);
             return CallbackToFutureAdapter.GetFuture(resolver)!;
         }
     }
 
-    private sealed class ResumptionResolver : Java.Lang.Object, CallbackToFutureAdapter.IResolver
+    private sealed class ResumptionResolver(ExonPlaybackController playback) : Java.Lang.Object, CallbackToFutureAdapter.IResolver
     {
         public Java.Lang.Object? AttachCompleter(CallbackToFutureAdapter.Completer? completer)
         {
@@ -109,11 +192,17 @@ public sealed class ExonMediaSessionService : MediaSessionService
             {
                 try
                 {
-                    var result = ExonApp.Services.Playback.BuildPlaybackResumptionResult();
-                    if (result is not null)
-                        completer.Set(result);
-                    else
-                        completer.SetException(new Java.Lang.IllegalStateException("No saved playback queue."));
+                    playback.ResumeWhenReady(result =>
+                    {
+                        if (result is not null)
+                        {
+                            completer.Set(result);
+                        }
+                        else
+                        {
+                            completer.SetException(new Java.Lang.IllegalStateException("No saved playback queue."));
+                        }
+                    });
                 }
                 catch (Exception ex)
                 {

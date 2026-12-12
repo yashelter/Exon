@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics.Tensors;
@@ -26,6 +25,8 @@ public sealed record DecodedAudioMetrics(
 public sealed class FfmpegAudioAnalyzer
 {
     public const int TargetSampleRate = 16_000;
+    private const int FEATURE_WINDOW_SECONDS = 120;
+    private const int READ_BUFFER_BYTES = 65536;
     private readonly string _ffmpegExecutable;
 
     public FfmpegAudioAnalyzer(string ffmpegExecutable = "ffmpeg")
@@ -62,109 +63,142 @@ public sealed class FfmpegAudioAnalyzer
         using var proc = Process.Start(psi)
             ?? throw new InvalidOperationException("Failed to start ffmpeg process. Make sure ffmpeg is in PATH.");
 
-        // Drain stderr asynchronously so pipe never deadlocks
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        using CancellationTokenRegistration registration = ct.Register(() =>
+        {
+            try
+            {
+                proc.Kill();
+            }
+            catch (InvalidOperationException)
+            {
+                // FFmpeg may already have exited.
+            }
+        });
+        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        byte[] buffer = new byte[READ_BUFFER_BYTES];
+        float[] samples = new float[TargetSampleRate * FEATURE_WINDOW_SECONDS];
+        AudioEnvelope envelope = new();
+        int copied = 0;
+        int read;
+        while ((read = await proc.StandardOutput.BaseStream.ReadAtLeastAsync(
+            buffer, buffer.Length, throwOnEndOfStream: false, ct).ConfigureAwait(false)) > 0)
+        {
+            ReadOnlySpan<float> block = MemoryMarshal.Cast<byte, float>(buffer.AsSpan(0, read));
+            envelope.Append(block);
+            int length = Math.Min(block.Length, samples.Length - copied);
+            block[..length].CopyTo(samples.AsSpan(copied));
+            copied += length;
+        }
 
-        using var ms = new MemoryStream(capacity: 16_000 * 4 * 180);
-        await proc.StandardOutput.BaseStream.CopyToAsync(ms, 65536, ct).ConfigureAwait(false);
         await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-
         string stderr = await stderrTask.ConfigureAwait(false);
-        if (proc.ExitCode != 0 && ms.Length == 0)
+        if (proc.ExitCode != 0 || copied == 0)
         {
             throw new InvalidOperationException($"FFmpeg failed ({proc.ExitCode}) on '{audioFilePath}': {stderr}");
         }
 
-        int sampleCount = (int)(ms.Length / sizeof(float));
-        var samples = new float[sampleCount];
-        if (sampleCount > 0)
-        {
-            Buffer.BlockCopy(ms.GetBuffer(), 0, samples, 0, sampleCount * sizeof(float));
-        }
-
-        return ComputeMetricsFromSamples(samples);
+        Array.Resize(ref samples, copied);
+        return envelope.Complete(samples);
     }
 
     public static DecodedAudioMetrics ComputeMetricsFromSamples(float[] samples)
     {
-        if (samples.Length == 0)
+        AudioEnvelope envelope = new();
+        envelope.Append(samples);
+        return envelope.Complete(samples);
+    }
+
+    // Merge adjacent buckets whenever they fill the buffer so the waveform spans even multi-hour sets.
+    private sealed class AudioEnvelope
+    {
+        private const int MAX_BUCKETS = TrackAudioProfile.WaveformBarCount * 8;
+        private const float SILENCE_GATE = 0.00316f;
+        private const float PRE_EMPHASIS = 0.85f;
+        private const float BROADBAND_WEIGHT = 0.52f;
+        private readonly double[] _energy = new double[MAX_BUCKETS];
+        private readonly double[] _presence = new double[MAX_BUCKETS];
+        private int _bucketSamples = 256;
+        private int _index;
+        private int _filled;
+        private float _previous;
+        private float _peak;
+
+        public void Append(ReadOnlySpan<float> samples)
         {
-            var flat = new byte[TrackAudioProfile.WaveformBarCount];
-            Array.Fill(flat, (byte)16);
-            return new DecodedAudioMetrics(flat, 120f, 0.5f, 0f, 1.0f, samples);
-        }
-
-        // 1. Fine RMS buckets (640 buckets):
-        //    - rmsBuckets: raw broadband RMS (exact for ReplayGain / LUFS calculation)
-        //    - visualBuckets: presence-weighted blend (broadband + high-pass pre-emphasis)
-        //      so vocal entries, percussion, and chorus/drop cycles stand out over flat sub-bass.
-        int fineBucketCount = Math.Min(640, Math.Max(1, samples.Length / 256));
-        var rmsBuckets = new float[fineBucketCount];
-        var visualBuckets = new float[fineBucketCount];
-        float globalPeak = 0f;
-        double globalSumSq = 0.0;
-        float prevSample = 0f;
-
-        for (int b = 0; b < fineBucketCount; b++)
-        {
-            int start = (int)((long)b * samples.Length / fineBucketCount);
-            int end = (int)((long)(b + 1) * samples.Length / fineBucketCount);
-            int len = end - start;
-            if (len <= 0)
-                continue;
-
-            ReadOnlySpan<float> slice = samples.AsSpan(start, len);
-            float dot = TensorPrimitives.Dot(slice, slice);
-            float broadbandRms = MathF.Sqrt(MathF.Max(0f, dot / len));
-            rmsBuckets[b] = broadbandRms;
-            globalSumSq += dot;
-
-            // 1-pole pre-emphasis (y = x[n] - 0.85 * x[n-1]) emphasizes >500 Hz musical dynamics
-            double preSumSq = 0.0;
-            for (int s = 0; s < len; s++)
+            while (!samples.IsEmpty)
             {
-                float cur = slice[s];
-                float hp = cur - (0.85f * prevSample);
-                prevSample = cur;
-                preSumSq += (double)hp * hp;
-            }
-            float preRms = (float)Math.Sqrt(preSumSq / len);
-            visualBuckets[b] = (broadbandRms * 0.52f) + (preRms * 0.48f);
+                if (_index == MAX_BUCKETS)
+                {
+                    _index /= 2;
+                    _bucketSamples *= 2;
+                    for (int i = 0; i < _index; i++)
+                    {
+                        _energy[i] = _energy[2 * i] + _energy[2 * i + 1];
+                        _presence[i] = _presence[2 * i] + _presence[2 * i + 1];
+                    }
+                    Array.Clear(_energy, _index, _index);
+                    Array.Clear(_presence, _index, _index);
+                }
 
-            float sliceMax = TensorPrimitives.MaxMagnitude(slice);
-            if (sliceMax > globalPeak)
-                globalPeak = sliceMax;
-        }
-
-        byte[] waveform = WaveformQuantizer.QuantizeRmsBuckets(visualBuckets);
-
-        // 2. Integrated loudness & ReplayGain (-18 dBFS target with silence gating)
-        double gatedSumSq = 0.0;
-        int gatedBuckets = 0;
-        for (int b = 0; b < fineBucketCount; b++)
-        {
-            if (rmsBuckets[b] > 0.00316f) // > -50 dBFS gate
-            {
-                gatedSumSq += (double)rmsBuckets[b] * rmsBuckets[b];
-                gatedBuckets++;
+                int count = Math.Min(samples.Length, _bucketSamples - _filled);
+                ReadOnlySpan<float> slice = samples[..count];
+                _energy[_index] += TensorPrimitives.Dot(slice, slice);
+                _peak = MathF.Max(_peak, MathF.Abs(TensorPrimitives.MaxMagnitude(slice)));
+                double highPass = 0;
+                foreach (float sample in slice)
+                {
+                    float hp = sample - PRE_EMPHASIS * _previous;
+                    _previous = sample;
+                    highPass += (double)hp * hp;
+                }
+                _presence[_index] += highPass;
+                samples = samples[count..];
+                _filled += count;
+                if (_filled == _bucketSamples)
+                {
+                    _index++;
+                    _filled = 0;
+                }
             }
         }
 
-        double meanRms = gatedBuckets > 0
-            ? Math.Sqrt(gatedSumSq / gatedBuckets)
-            : Math.Sqrt(globalSumSq / Math.Max(1, samples.Length));
+        public DecodedAudioMetrics Complete(float[] samples)
+        {
+            if (samples.Length == 0)
+            {
+                byte[] flat = new byte[TrackAudioProfile.WaveformBarCount];
+                Array.Fill(flat, (byte)16);
+                return new DecodedAudioMetrics(flat, 120f, 0.5f, 0f, 1.0f, samples);
+            }
 
-        float lufsApprox = meanRms > 1e-6 ? (float)(20.0 * Math.Log10(meanRms) - 0.691) : -60f;
-        float replayGainDb = Math.Clamp(-18.0f - lufsApprox, -18.0f, 15.0f);
-        float replayGainPeak = Math.Clamp(globalPeak, 0.01f, 2.0f);
+            float[] visual = new float[_index + (_filled > 0 ? 1 : 0)];
+            double total = 0;
+            double gated = 0;
+            long gatedCount = 0;
+            for (int i = 0; i < visual.Length; i++)
+            {
+                int count = i == _index ? _filled : _bucketSamples;
+                float rms = (float)Math.Sqrt(_energy[i] / count);
+                float presence = (float)Math.Sqrt(_presence[i] / count);
+                visual[i] = BROADBAND_WEIGHT * rms + (1f - BROADBAND_WEIGHT) * presence;
+                total += _energy[i];
+                if (rms > SILENCE_GATE)
+                {
+                    gated += _energy[i];
+                    gatedCount += count;
+                }
+            }
 
-        // Normalized perceptual energy [0..1]
-        float energy = Math.Clamp((lufsApprox + 36f) / 30f, 0f, 1f);
-
-        // 3. Tempo (BPM) estimation via onset flux autocorrelation (60..180 BPM)
-        float bpm = EstimateBpm(samples, TargetSampleRate);
-
-        return new DecodedAudioMetrics(waveform, bpm, energy, replayGainDb, replayGainPeak, samples);
+            long totalCount = (long)_index * _bucketSamples + _filled;
+            double meanRms = Math.Sqrt(gatedCount > 0 ? gated / gatedCount : total / totalCount);
+            float lufsApprox = meanRms > 1e-6 ? (float)(20.0 * Math.Log10(meanRms) - 0.691) : -60f;
+            float replayGainDb = Math.Clamp(-18.0f - lufsApprox, -18.0f, 15.0f);
+            float replayGainPeak = Math.Clamp(_peak, 0.01f, 2.0f);
+            float energy = Math.Clamp((lufsApprox + 36f) / 30f, 0f, 1f);
+            float bpm = EstimateBpm(samples, TargetSampleRate);
+            return new DecodedAudioMetrics(WaveformQuantizer.QuantizeRmsBuckets(visual), bpm,
+                energy, replayGainDb, replayGainPeak, samples);
+        }
     }
 
     private static float EstimateBpm(ReadOnlySpan<float> samples, int sampleRate)

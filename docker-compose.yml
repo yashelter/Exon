@@ -41,6 +41,7 @@ services:
       - EXON_DATA_DIR=/data
       # Опционально: смонтируй папку музыки Navidrome (rw) и укажи EXON_MUSIC_DIR=/music,
       # чтобы кнопка «Удалить трек» в Exon удаляла файл на сервере и запускала скан Navidrome
+      - EXON_DELETE_ALLOWED_USERS=${EXON_DELETE_ALLOWED_USERS:-}
       - EXON_MUSIC_DIR=${EXON_MUSIC_DIR:-}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:5180/api/v1/health || exit 1"]

@@ -65,6 +65,10 @@ public partial class CompanionJsonContext : JsonSerializerContext
 public sealed class CompanionApiClient
 {
     private readonly HttpClient _http;
+    private static readonly TimeSpan TOKEN_LIFETIME = TimeSpan.FromMinutes(10);
+    private readonly object _authLock = new();
+    private (string Salt, string Token) _session;
+    private DateTimeOffset _expiresAt;
     private SubsonicCredentials? _credentials;
     private string? _companionBaseUrl;
     private string? _adminApiKey;
@@ -76,11 +80,15 @@ public sealed class CompanionApiClient
 
     public void Configure(SubsonicCredentials credentials, string? customCompanionBaseUrl = null, string? adminApiKey = null)
     {
-        _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
-        _companionBaseUrl = string.IsNullOrWhiteSpace(customCompanionBaseUrl)
-            ? $"{credentials.NormalizedBaseUrl}/exon"
-            : customCompanionBaseUrl.Trim().TrimEnd('/');
-        _adminApiKey = adminApiKey;
+        lock (_authLock)
+        {
+            _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
+            _companionBaseUrl = string.IsNullOrWhiteSpace(customCompanionBaseUrl)
+                ? $"{credentials.NormalizedBaseUrl}/exon"
+                : customCompanionBaseUrl.Trim().TrimEnd('/');
+            _adminApiKey = adminApiKey;
+            _expiresAt = default;
+        }
     }
 
     public async Task<CompanionHealthDto?> GetHealthAsync(CancellationToken ct = default)
@@ -192,21 +200,32 @@ public sealed class CompanionApiClient
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath, bool includeAdminKey)
     {
-        if (_credentials is null || string.IsNullOrWhiteSpace(_companionBaseUrl))
-            throw new InvalidOperationException("CompanionApiClient is not configured.");
-
-        var (salt, token) = _credentials.CreateAuthToken();
-        var req = new HttpRequestMessage(method, $"{_companionBaseUrl}{relativePath}");
-        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
-        req.Headers.TryAddWithoutValidation("X-Subsonic-User", _credentials.Username);
-        req.Headers.TryAddWithoutValidation("X-Subsonic-Token", token);
-        req.Headers.TryAddWithoutValidation("X-Subsonic-Salt", salt);
-
-        if (includeAdminKey && !string.IsNullOrWhiteSpace(_adminApiKey))
+        lock (_authLock)
         {
-            req.Headers.TryAddWithoutValidation("X-Exon-Admin-Key", _adminApiKey);
-        }
+            if (_credentials is null || string.IsNullOrWhiteSpace(_companionBaseUrl))
+            {
+                throw new InvalidOperationException("CompanionApiClient is not configured.");
+            }
 
-        return req;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (now >= _expiresAt)
+            {
+                _session = _credentials.CreateAuthToken();
+                _expiresAt = now + TOKEN_LIFETIME;
+            }
+
+            HttpRequestMessage req = new(method, $"{_companionBaseUrl}{relativePath}");
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
+            req.Headers.Add("X-Subsonic-User", _credentials.Username);
+            req.Headers.Add("X-Subsonic-Token", _session.Token);
+            req.Headers.Add("X-Subsonic-Salt", _session.Salt);
+
+            if (includeAdminKey && !string.IsNullOrWhiteSpace(_adminApiKey))
+            {
+                req.Headers.Add("X-Exon-Admin-Key", _adminApiKey);
+            }
+
+            return req;
+        }
     }
 }

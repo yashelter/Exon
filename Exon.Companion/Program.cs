@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.RateLimiting;
 using Exon.Companion.Auth;
 using Exon.Companion.Data;
 using Exon.Core.Companion;
@@ -17,6 +19,14 @@ app.Run();
 
 public static class CompanionAppFactory
 {
+    private const int MAX_BODY_BYTES = 256 * 1024;
+    private const int MAX_ADMIN_BODY_BYTES = 64 * 1024 * 1024;
+    private const int MAX_CACHED_TOKENS = 1024;
+    private const int REQUESTS_PER_MINUTE = 60;
+    private const string ADMIN_PROFILES = "/api/v1/admin/profiles";
+    private const string SYNC_POLICY = "sync";
+    private const string NAV_CLIENT = "Navidrome";
+
     public static WebApplication Create(string[] args, IDictionary<string, string?>? configOverrides = null)
     {
         var builder = WebApplication.CreateSlimBuilder(args);
@@ -44,12 +54,39 @@ public static class CompanionAppFactory
         string dbPath = builder.Configuration["EXON_DB_PATH"] ?? Path.Combine(dataDir, "companion.db");
 
         builder.Services.AddSingleton(new CompanionRepository(dbPath));
-        builder.Services.AddHttpClient<NavidromeTokenValidator>(client =>
+        HashSet<string> allowedUsers = new((builder.Configuration["EXON_DELETE_ALLOWED_USERS"] ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
+        builder.Services.AddMemoryCache(options => options.SizeLimit = MAX_CACHED_TOKENS);
+        builder.Services.AddHttpClient<NavidromeTokenValidator>(ConfigureNavidromeClient);
+        builder.Services.AddHttpClient(NAV_CLIENT, ConfigureNavidromeClient);
+        builder.Services.AddRateLimiter(options =>
         {
-            client.Timeout = TimeSpan.FromSeconds(5);
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.AddFixedWindowLimiter(SYNC_POLICY, limiter =>
+            {
+                limiter.PermitLimit = REQUESTS_PER_MINUTE;
+                limiter.Window = TimeSpan.FromMinutes(1);
+            });
         });
 
-        var app = builder.Build();
+        WebApplication app = builder.Build();
+        app.UseRouting();
+        app.UseRateLimiter();
+        app.Use(async (context, next) =>
+        {
+            IHttpMaxRequestBodySizeFeature? body = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            long limit = context.Request.Path == ADMIN_PROFILES ? MAX_ADMIN_BODY_BYTES : MAX_BODY_BYTES;
+            if (context.Request.ContentLength > limit)
+            {
+                context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                return;
+            }
+            if (body is { IsReadOnly: false })
+            {
+                body.MaxRequestBodySize = limit;
+            }
+            await next(context);
+        });
         app.UseResponseCompression();
 
         app.MapGet("/api/v1/health", (CompanionRepository repo) =>
@@ -75,9 +112,9 @@ public static class CompanionAppFactory
             ms.Position = 0;
             await ms.CopyToAsync(ctx.Response.Body, ctx.RequestAborted);
             return Results.Empty;
-        });
+        }).RequireRateLimiting(SYNC_POLICY);
 
-        app.MapPut("/api/v1/admin/profiles", async (
+        app.MapPut(ADMIN_PROFILES, async (
             ProfileBatchUpsertRequest request,
             HttpContext ctx,
             NavidromeTokenValidator auth,
@@ -102,7 +139,7 @@ public static class CompanionAppFactory
 
             repo.RecordTelemetry(user, request.Events);
             return Results.NoContent();
-        });
+        }).RequireRateLimiting(SYNC_POLICY);
 
         app.MapGet("/api/v1/telemetry/affinities", async (
             HttpContext ctx,
@@ -127,6 +164,11 @@ public static class CompanionAppFactory
             if (user is null)
                 return Results.Unauthorized();
 
+            if (!allowedUsers.Contains(user))
+            {
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            }
+
             string? storedFingerprint = repo.DeleteProfile(subsonicId);
             string? musicRoot = builder.Configuration["EXON_MUSIC_DIR"];
             string navUrl = (builder.Configuration["NAVIDROME_INTERNAL_URL"] ?? "http://navidrome:4533").TrimEnd('/');
@@ -144,7 +186,7 @@ public static class CompanionAppFactory
                 string? relPath = null;
                 try
                 {
-                    var client = httpFactory.CreateClient();
+                    using HttpClient client = httpFactory.CreateClient(NAV_CLIENT);
                     string getSongUrl = $"{navUrl}/rest/getSong.view?u={Uri.EscapeDataString(subUser)}&t={Uri.EscapeDataString(subToken)}&s={Uri.EscapeDataString(subSalt)}&v=1.16.1&c=ExonCompanion&f=json&id={Uri.EscapeDataString(subsonicId)}";
                     string json = await client.GetStringAsync(getSongUrl, ctx.RequestAborted);
                     using var doc = System.Text.Json.JsonDocument.Parse(json);
@@ -174,10 +216,10 @@ public static class CompanionAppFactory
                         deletedFile = true;
                         try
                         {
-                            var client = httpFactory.CreateClient();
+                            using HttpClient client = httpFactory.CreateClient(NAV_CLIENT);
                             string scanUrl = $"{navUrl}/rest/startScan.view?u={Uri.EscapeDataString(subUser)}&t={Uri.EscapeDataString(subToken)}&s={Uri.EscapeDataString(subSalt)}&v=1.16.1&c=ExonCompanion&f=json";
-                            await client.GetAsync(scanUrl, ctx.RequestAborted);
-                            triggeredScan = true;
+                            using HttpResponseMessage response = await client.GetAsync(scanUrl, ctx.RequestAborted);
+                            triggeredScan = response.IsSuccessStatusCode;
                         }
                         catch { }
                     }
@@ -196,5 +238,10 @@ public static class CompanionAppFactory
         });
 
         return app;
+    }
+
+    private static void ConfigureNavidromeClient(HttpClient client)
+    {
+        client.Timeout = TimeSpan.FromSeconds(5);
     }
 }

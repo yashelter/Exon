@@ -45,6 +45,10 @@ public sealed class YouTubeDownloadService
     private readonly YtDlpDownloadEngine _ytDlp;
     private readonly ConcurrentDictionary<string, byte> _activeDownloads = new();
     private readonly object _libraryLock = new();
+    private readonly Func<string?> _currentTrackId;
+
+    public event Action<string>? TrackLocalPathChanged;
+    public event Action<string>? TrackDeleted;
 
     public event Action<string>? StatusChanged;
 
@@ -53,9 +57,11 @@ public sealed class YouTubeDownloadService
         LocalWaveformExtractor waveformExtractor,
         HttpClient httpClient,
         YtDlpDownloadEngine ytDlp,
-        string appFilesDir)
+        string appFilesDir,
+        Func<string?> currentTrackId)
     {
         _db = db;
+        _currentTrackId = currentTrackId;
         _waveformExtractor = waveformExtractor;
         _ = httpClient;
         _youtubeSocketsHandler = new SocketsHttpHandler
@@ -86,13 +92,21 @@ public sealed class YouTubeDownloadService
     public static string? TryExtractVideoId(string? urlOrText)
     {
         if (string.IsNullOrWhiteSpace(urlOrText))
+        {
             return null;
+        }
 
         // Extract URL from shared text if surrounded by title/description
-        var urlMatch = Regex.Match(urlOrText, @"https?://[^\s]+", RegexOptions.IgnoreCase);
+        Match urlMatch = Regex.Match(urlOrText, @"https?://[^\s]+", RegexOptions.IgnoreCase);
         string candidate = urlMatch.Success ? urlMatch.Value : urlOrText.Trim();
 
-        var vid = VideoId.TryParse(candidate);
+        VideoId? vid = VideoId.TryParse(candidate);
+        if (vid is null && Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri) &&
+            (uri.Host == "youtube.com" || uri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)) &&
+            uri.Segments is ["/", "live/", string id])
+        {
+            vid = VideoId.TryParse(id.TrimEnd('/'));
+        }
         if (vid is null && urlMatch.Success)
         {
             vid = VideoId.TryParse(candidate.TrimEnd('.', ',', '!', '?', ')', ']', ';', '"', '\''));
@@ -100,15 +114,53 @@ public sealed class YouTubeDownloadService
         return vid?.Value;
     }
 
-    public long GetCacheUsageBytes()
+    public long GetCacheUsageBytes() => GetUsageBytes(_ytDir, SearchOption.TopDirectoryOnly);
+
+    public long GetPartialUsageBytes() => GetUsageBytes(Path.Combine(_ytDir, PARTIAL_DIRECTORY), SearchOption.AllDirectories);
+
+    private static long GetUsageBytes(string directory, SearchOption scope)
     {
+        long total = 0;
         try
         {
-            if (!Directory.Exists(_ytDir)) return 0L;
-            return Directory.EnumerateFiles(_ytDir, "*", SearchOption.AllDirectories)
-                .Sum(f => { try { return new FileInfo(f).Length; } catch { return 0L; } });
+            if (Directory.Exists(directory))
+            {
+                foreach (string file in Directory.EnumerateFiles(directory, "*", scope))
+                {
+                    FileInfo info = new(file);
+                    if (info.Exists)
+                    {
+                        total += info.Length;
+                    }
+                }
+            }
         }
-        catch { return 0L; }
+        catch (IOException ex)
+        {
+            ExonLog.Warn("YouTube", "Could not read the complete cache size.", ex);
+        }
+        return total;
+    }
+
+    public void ClearInterruptedDownloads()
+    {
+        lock (_libraryLock)
+        {
+            string partial = Path.Combine(_ytDir, PARTIAL_DIRECTORY);
+            if (!Directory.Exists(partial))
+            {
+                return;
+            }
+            HashSet<string> pending = _db.GetDetailedPendingYouTubeJobs().Select(job => job.VideoId).ToHashSet();
+            foreach (string folder in Directory.EnumerateDirectories(partial))
+            {
+                string videoId = Path.GetFileName(folder);
+                if (!_activeDownloads.ContainsKey(videoId) && !pending.Contains(videoId))
+                {
+                    TryDeleteStaging(folder);
+                }
+            }
+        }
     }
 
     internal async Task<TrackDescriptor> DownloadAsync(
@@ -137,7 +189,7 @@ public sealed class YouTubeDownloadService
             string engineUsed = primaryEngine;
 
             ExonLog.Info("YouTube",
-                $"Выбор движка для {videoId} ({quality}): основной={primaryEngine}, резерв={fallbackEngine} (cookies: {cookieSnapshot.RawCookies.Count}, авторизация: {(cookieSnapshot.HasAuthCookies ? "да" : "нет")}).");
+                $"Selected {primaryEngine} with {fallbackEngine} fallback for {videoId} ({quality}), authenticated: {cookieSnapshot.HasAuthCookies}.");
 
             DownloadedMedia downloaded;
             try
@@ -148,7 +200,7 @@ public sealed class YouTubeDownloadService
             }
             catch (Exception primary) when (IsSourceFailure(primary) && !cancellationToken.IsCancellationRequested)
             {
-                ExonLog.Warn("YouTube", $"[{primaryEngine}] Не удалось скачать {videoId} ({quality}), переход на резерв {fallbackEngine}: {primary.Message}", primary);
+                ExonLog.Warn("YouTube", $"[{primaryEngine}] Failed to download {videoId} ({quality}), switching to {fallbackEngine}: {primary.Message}", primary);
                 Report(progress, $"Резервная загрузка через {fallbackEngine}…");
                 engineUsed = fallbackEngine;
                 try
@@ -159,7 +211,7 @@ public sealed class YouTubeDownloadService
                 }
                 catch (Exception fallback) when (IsSourceFailure(fallback) && !cancellationToken.IsCancellationRequested)
                 {
-                    ExonLog.Error("YouTube", $"[{fallbackEngine}] Резервная загрузка {videoId} ({quality}) завершилась ошибкой: {fallback.Message}", fallback);
+                    ExonLog.Error("YouTube", $"[{fallbackEngine}] Fallback download failed for {videoId} ({quality}): {fallback.Message}", fallback);
                     throw new YouTubeDownloadException("Оба способа загрузки завершились ошибкой.",
                         new AggregateException(primary, fallback));
                 }
@@ -169,7 +221,7 @@ public sealed class YouTubeDownloadService
             VerifyCompletedMedia(downloaded, quality);
             TrackDescriptor track = Publish(job.Id, videoId, quality, downloaded);
             TryDeleteStaging(Path.GetDirectoryName(staging)!);
-            ExonLog.Info("YouTube", $"[{engineUsed}] Этап «publish» завершён для {videoId} ({quality}): {downloaded.Title}");
+            ExonLog.Info("YouTube", $"[{engineUsed}] Published {videoId} ({quality}): {downloaded.Title}");
             _ = _waveformExtractor.GetOrExtractAsync(track, CancellationToken.None);
             Report(progress, $"Готово: {downloaded.Title}", 100);
             return track;
@@ -226,7 +278,7 @@ public sealed class YouTubeDownloadService
                 ExternalId: videoId,
                 Title: downloaded.Title,
                 Artist: downloaded.Author,
-                Album: quality == YouTubeDownloadQuality.AudioOnlyOpus ? "YouTube Audio" : "YouTube Video",
+                Album: quality == YouTubeDownloadQuality.AudioOnlyOpus ? "YouTube Audio" : $"YouTube Video · {downloaded.Resolution}p",
                 Duration: TimeSpan.FromMilliseconds(downloaded.DurationMs),
                 Codec: downloaded.AudioCodec,
                 BitrateKbps: downloaded.AudioBitrateKbps,
@@ -268,6 +320,10 @@ public sealed class YouTubeDownloadService
                 throw;
             }
 
+            if (previous is not null)
+            {
+                TrackLocalPathChanged?.Invoke(trackId);
+            }
             DeleteObsoleteFile(previous?.AudioFilePath);
             if (previous?.VideoFilePath != previous?.AudioFilePath)
             {
@@ -282,7 +338,7 @@ public sealed class YouTubeDownloadService
             {
                 ExonLog.Warn("YouTube", "Could not enforce the YouTube storage quota after publishing.", ex);
             }
-            return descriptor;
+            return _db.GetTrackById(trackId) ?? descriptor;
         }
     }
 
@@ -347,11 +403,12 @@ public sealed class YouTubeDownloadService
                 string partial = Path.Combine(_ytDir, PARTIAL_DIRECTORY);
                 if (Directory.Exists(partial))
                 {
+                    HashSet<string> pending = _db.GetDetailedPendingYouTubeJobs().Select(job => job.VideoId).ToHashSet();
                     DateTime cutoff = DateTime.UtcNow.AddDays(-7);
                     foreach (string folder in Directory.EnumerateDirectories(partial))
                     {
                         string videoId = Path.GetFileName(folder);
-                        if (!_activeDownloads.ContainsKey(videoId) &&
+                        if (!_activeDownloads.ContainsKey(videoId) && !pending.Contains(videoId) &&
                             Directory.GetLastWriteTimeUtc(folder) < cutoff &&
                             !Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
                                 .Any(path => File.GetLastWriteTimeUtc(path) >= cutoff))
@@ -387,10 +444,17 @@ public sealed class YouTubeDownloadService
                 return;
             }
 
-            File.Delete(rec.VideoFilePath);
             long remainingBytes = File.Exists(rec.AudioFilePath) ? new FileInfo(rec.AudioFilePath).Length : 0L;
-            _db.SetTrackLocalPath(trackId, rec.AudioFilePath, localVideoPath: null);
-            _db.UpsertYouTubeDownload(rec with { VideoFilePath = null, TotalBytes = remainingBytes });
+            TrackDescriptor? track = _db.GetTrackById(trackId);
+            if (track is null || remainingBytes <= 0)
+            {
+                return;
+            }
+            _db.SaveCompletedYouTubeDownload(
+                track with { LocalVideoFilePath = null, FileSizeBytes = remainingBytes, Album = "YouTube Audio" },
+                rec with { VideoFilePath = null, TotalBytes = remainingBytes });
+            TrackLocalPathChanged?.Invoke(trackId);
+            DeleteObsoleteFile(rec.VideoFilePath);
         }
     }
 
@@ -399,15 +463,16 @@ public sealed class YouTubeDownloadService
         lock (_libraryLock)
         {
             YouTubeDownloadRecord? rec = _db.GetYouTubeDownload(trackId);
+            _db.RemoveYouTubeDownloadRecord(trackId);
+            TrackDeleted?.Invoke(trackId);
             if (rec is not null)
             {
-                File.Delete(rec.AudioFilePath);
+                DeleteObsoleteFile(rec.AudioFilePath);
                 if (rec.VideoFilePath is not null && rec.VideoFilePath != rec.AudioFilePath)
                 {
-                    File.Delete(rec.VideoFilePath);
+                    DeleteObsoleteFile(rec.VideoFilePath);
                 }
             }
-            _db.RemoveYouTubeDownloadRecord(trackId);
         }
     }
 
@@ -416,12 +481,22 @@ public sealed class YouTubeDownloadService
         lock (_libraryLock)
         {
             long maxBytes = GetQuotaLimitGb() * BYTES_PER_GB;
-            IReadOnlyList<YouTubeDownloadRecord> candidates = _db.SelectYouTubeEvictionCandidates(maxBytes, keepTrackId);
+            if (GetPartialUsageBytes() + GetCacheUsageBytes() > maxBytes)
+            {
+                ClearInterruptedDownloads();
+            }
+            int removed = 0;
+            IReadOnlyList<YouTubeDownloadRecord> candidates = _db.SelectYouTubeEvictionCandidates(
+                maxBytes, keepTrackId, _currentTrackId());
             foreach (YouTubeDownloadRecord item in candidates)
             {
-                DeleteYouTubeItem(item.TrackId);
+                if (item.TrackId != _currentTrackId())
+                {
+                    DeleteYouTubeItem(item.TrackId);
+                    removed++;
+                }
             }
-            return candidates.Count;
+            return removed;
         }
     }
 
@@ -461,13 +536,15 @@ public sealed class YouTubeDownloadService
             try
             {
                 ExonLog.Info("YouTube",
-                    $"[YoutubeExplode] Попытка {attempt + 1}, этап «{stage}» для {videoId} ({quality}), cookies: {cookies.NetCookies.Count} (авторизация: {(cookies.HasAuthCookies ? "да" : "нет")}).");
+                    $"[YoutubeExplode] Attempt {attempt + 1}, {stage} for {videoId} ({quality}), authenticated: {cookies.HasAuthCookies}.");
                 Report(progress, "Получение форматов через YoutubeExplode…");
                 (Video video, StreamManifest manifest) = await ResolveManifestAsync(youtube, videoId, cancellationToken)
                     .ConfigureAwait(false);
 
+                progress?.Report(new YouTubeDownloadProgress("Выбор дорожек…", null, video.Title));
                 AudioOnlyStreamInfo? audio = manifest.GetAudioOnlyStreams()
-                    .OrderByDescending(stream => stream.AudioCodec.Equals("opus", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(AudioPreference)
+                    .ThenByDescending(stream => stream.AudioCodec.Equals("opus", StringComparison.OrdinalIgnoreCase))
                     .ThenByDescending(stream => stream.Bitrate.BitsPerSecond)
                     .FirstOrDefault();
                 IVideoStreamInfo? picture = null;
@@ -482,6 +559,7 @@ public sealed class YouTubeDownloadService
 
                     picture = candidates.Where(stream => GetResolution(stream) <= maxHeight)
                         .OrderByDescending(GetResolution)
+                        .ThenByDescending(stream => stream is IAudioStreamInfo mux ? AudioPreference(mux) : AudioPreference(audio!))
                         .ThenBy(stream => stream.VideoCodec.StartsWith("av01", StringComparison.OrdinalIgnoreCase))
                         .ThenByDescending(stream => stream is VideoOnlyStreamInfo)
                         .ThenByDescending(stream => stream.Bitrate.BitsPerSecond)
@@ -490,6 +568,10 @@ public sealed class YouTubeDownloadService
                     {
                         throw new YouTubeDownloadException("Не найден подходящий видеопоток.");
                     }
+                    if (GetResolution(picture) < maxHeight)
+                    {
+                        StatusChanged?.Invoke($"Доступно только {GetResolution(picture)}p вместо {maxHeight}p.");
+                    }
                 }
 
                 IAudioStreamInfo sound = (picture as IAudioStreamInfo) ?? audio
@@ -497,34 +579,48 @@ public sealed class YouTubeDownloadService
                 bool muxed = picture is MuxedStreamInfo;
                 stage = muxed ? "muxed" : "audio";
                 Report(progress, muxed ? "Скачивание видео со звуком…" : "Скачивание аудио…");
-                string audioPath = await CopyYoutubeStreamAsync(youtube, sound, staging, "audio",
-                    expectAudio: true, expectVideo: muxed,
-                    progress, 0, picture is VideoOnlyStreamInfo ? 20 : 100, cancellationToken).ConfigureAwait(false);
-
-                string? videoPath = picture is null ? null : audioPath;
+                string audioPath;
+                string? videoPath;
                 if (picture is VideoOnlyStreamInfo videoOnly)
                 {
-                    stage = "video";
-                    Report(progress, $"Скачивание видео {GetResolution(videoOnly)}p…");
-                    videoPath = await CopyYoutubeStreamAsync(youtube, videoOnly, staging, "video",
-                        expectAudio: false, expectVideo: true,
-                        progress, 20, 100, cancellationToken).ConfigureAwait(false);
+                    stage = "audio + video";
+                    (audioPath, videoPath) = await SplitDownload.RunAsync(
+                        (sink, token) => CopyYoutubeStreamAsync(youtube, sound, staging, "audio", true, false, sink, token),
+                        (sink, token) => CopyYoutubeStreamAsync(youtube, videoOnly, staging, "video", false, true, sink, token),
+                        progress, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    audioPath = await CopyYoutubeStreamAsync(youtube, sound, staging, "audio", true, muxed,
+                        progress, cancellationToken).ConfigureAwait(false);
+                    videoPath = muxed ? audioPath : null;
                 }
 
                 return new DownloadedMedia(video.Title, video.Author.ChannelTitle,
                     (long)(video.Duration?.TotalMilliseconds ?? 0), audioPath, videoPath, sound.AudioCodec,
-                    (int)sound.Bitrate.KiloBitsPerSecond);
+                    (int)sound.Bitrate.KiloBitsPerSecond, picture is null ? null : GetResolution(picture));
             }
             catch (Exception ex) when (attempt == 0 && stage != "manifest" && IsForbidden(ex) && !cancellationToken.IsCancellationRequested)
             {
-                ExonLog.Warn("YouTube", $"[YoutubeExplode] Этап «{stage}» вернул HTTP 403 для {videoId}; обновление манифеста: {ex.Message}", ex);
+                ExonLog.Warn("YouTube", $"[YoutubeExplode] {stage} returned HTTP 403 for {videoId}, refreshing manifest: {ex.Message}", ex);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                ExonLog.Warn("YouTube", $"[YoutubeExplode] Сбой на этапе «{stage}» (попытка {attempt + 1}) для {videoId}: {ex.Message}", ex);
+                ExonLog.Warn("YouTube", $"[YoutubeExplode] {stage} failed (attempt {attempt + 1}) for {videoId}: {ex.Message}", ex);
                 throw;
             }
         }
+    }
+
+    private static int AudioPreference(IAudioStreamInfo stream)
+    {
+        string? language = stream.AudioLanguage?.Name;
+        if (language?.Contains("original", StringComparison.OrdinalIgnoreCase) == true ||
+            language?.Contains("оригинал", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            return 2;
+        }
+        return stream.IsAudioLanguageDefault == true ? 1 : 0;
     }
 
     private static int GetResolution(IVideoStreamInfo stream) =>
@@ -567,7 +663,7 @@ public sealed class YouTubeDownloadService
     private static async Task<string> CopyYoutubeStreamAsync(
         YoutubeClient youtube, IStreamInfo format, string staging, string role,
         bool expectAudio, bool expectVideo,
-        IProgress<YouTubeDownloadProgress>? progress, int startPercent, int endPercent, CancellationToken cancellationToken)
+        IProgress<YouTubeDownloadProgress>? progress, CancellationToken cancellationToken)
     {
         long expected = format.Size.Bytes;
         if (expected <= 0)
@@ -634,7 +730,7 @@ public sealed class YouTubeDownloadService
 
                 await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
                 offset += read;
-                int percent = Math.Min(99, startPercent + (int)((endPercent - startPercent) * (double)offset / expected));
+                int percent = Math.Min(99, (int)(100d * offset / expected));
                 if (percent != lastPercent)
                 {
                     progress?.Report(new YouTubeDownloadProgress("Скачивание через YoutubeExplode…", percent));
@@ -850,7 +946,7 @@ public sealed class YouTubeDownloadService
             {
                 string errBody = await ReadErrorSnippetAsync(response, cancellationToken).ConfigureAwait(false);
                 ExonLog.Warn("YouTube",
-                    $"[YoutubeExplode] HTTP 400 от {uri!.AbsolutePath} (client={clientName ?? "?"}, withAuth={hadAuth}): {errBody}");
+                    $"[YoutubeExplode] HTTP 400 from {uri!.AbsolutePath} (client={clientName ?? "?"}, withAuth={hadAuth}): {errBody}");
 
                 if (!hadAuth || bufferedApiBody is null)
                 {
@@ -866,7 +962,7 @@ public sealed class YouTubeDownloadService
                 {
                     string retryErr = await ReadErrorSnippetAsync(retryResponse, cancellationToken).ConfigureAwait(false);
                     ExonLog.Warn("YouTube",
-                        $"[YoutubeExplode] HTTP 400 от {uri.AbsolutePath} (client={clientName ?? "?"}, withAuth=false): {retryErr}");
+                        $"[YoutubeExplode] HTTP 400 from {uri.AbsolutePath} (client={clientName ?? "?"}, withAuth=false): {retryErr}");
                 }
                 return retryResponse;
             }
@@ -934,7 +1030,7 @@ public sealed class YouTubeDownloadService
             }
             catch
             {
-                return "(не удалось прочитать тело ответа)";
+                return "(could not read response body)";
             }
         }
 
@@ -946,11 +1042,11 @@ public sealed class YouTubeDownloadService
 
 }
 
-public sealed record YouTubeDownloadProgress(string Message, int? Percent);
+public sealed record YouTubeDownloadProgress(string Message, int? Percent, string? Title = null);
 
 internal sealed record DownloadedMedia(
     string Title, string Author, long DurationMs, string AudioPath,
-    string? VideoPath, string AudioCodec, int? AudioBitrateKbps);
+    string? VideoPath, string AudioCodec, int? AudioBitrateKbps, int? Resolution);
 
 internal sealed class YouTubeDownloadException(string message, Exception? innerException = null)
     : Exception(message, innerException);

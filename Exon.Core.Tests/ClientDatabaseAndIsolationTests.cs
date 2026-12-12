@@ -27,12 +27,6 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
             TimeSpan.FromMinutes(4), "flac", 1411, 96000, 24,
             IsFavorite: true, PlayCount: 3, ReplayGainTrackDb: -6f, ReplayGainPeak: 0.98f, LocalFilePath: null);
 
-        var locTrack = new TrackDescriptor(
-            TrackDescriptor.MakeId(MediaSection.LocalStorage, "l1"),
-            MediaSection.LocalStorage, "l1", "Phone Song", "Band B", null,
-            TimeSpan.FromMinutes(3), "mp3", 320, 44100, 16,
-            IsFavorite: false, PlayCount: 0, ReplayGainTrackDb: null, ReplayGainPeak: null, LocalFilePath: "/sdcard/Music/b.mp3");
-
         var ytTrack = new TrackDescriptor(
             TrackDescriptor.MakeId(MediaSection.YouTube, "vid123"),
             MediaSection.YouTube, "vid123", "Long Podcast", "Creator", null,
@@ -40,16 +34,14 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
             IsFavorite: true, PlayCount: 1, ReplayGainTrackDb: null, ReplayGainPeak: null,
             LocalFilePath: "/data/yt/vid123.opus", LocalVideoFilePath: "/data/yt/vid123.mp4");
 
-        _db.UpsertTracks(new[] { navTrack, locTrack, ytTrack });
+        _db.UpsertTracks(new[] { navTrack, ytTrack });
 
         Assert.Single(_db.GetTracks(MediaSection.Navidrome));
-        Assert.Single(_db.GetTracks(MediaSection.LocalStorage));
         Assert.Single(_db.GetTracks(MediaSection.YouTube));
         Assert.Equal("FLAC • 24/96kHz", _db.GetTracks(MediaSection.Navidrome)[0].QualityBadge);
 
         // Favorites ("Понравившиеся") are strictly per section
         Assert.Single(_db.GetTracks(MediaSection.Navidrome, favoritesOnly: true));
-        Assert.Empty(_db.GetTracks(MediaSection.LocalStorage, favoritesOnly: true));
         Assert.Single(_db.GetTracks(MediaSection.YouTube, favoritesOnly: true));
 
         // Cross-section playlist insertion MUST be blocked
@@ -110,13 +102,16 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
         var candidates = _db.SelectYouTubeEvictionCandidates(maxQuotaBytes: 6 * gb);
         Assert.Single(candidates);
         Assert.Equal(watchedOld.Id, candidates[0].TrackId);
+        Assert.Empty(_db.SelectYouTubeEvictionCandidates(6 * gb, unwatchedNew.Id, watchedOld.Id));
+        Assert.Equal(unwatchedNew.Id, Assert.Single(_db.SelectYouTubeEvictionCandidates(6 * gb,
+            playingTrackId: watchedOld.Id)).TrackId);
     }
 
     [Fact]
     public void YouTubeDownloadJobs_SurviveReopenAndLimitRetries()
     {
         int id = Assert.IsType<int>(_db.TryCreateYouTubeJob("video123", 3));
-        Assert.Null(_db.TryCreateYouTubeJob("video123", 1));
+        Assert.Null(_db.TryCreateYouTubeJob("video123", 3));
 
         using ExonClientDatabase reopened = new(_tempDbPath);
         Assert.Equal([new PendingYouTubeDownloadJob(id, false)], reopened.GetPendingYouTubeJobs());
@@ -198,12 +193,12 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
         Assert.True(YouTubeCookieFormatter.HasAuthenticationCookies(signedIn));
 
         string netscape = YouTubeCookieFormatter.FormatNetscapeFile(
-            signedIn,
+            YouTubeCookieFormatter.ToNetCookies([("m.youtube.com", "SAPISID=sapi1/xyz; __Host-GAPS=hostval")]),
             new DateTimeOffset(2026, 11, 25, 12, 0, 0, TimeSpan.Zero));
         Assert.StartsWith("# Netscape HTTP Cookie File\n", netscape);
         Assert.Contains(".youtube.com\tTRUE\t/\tTRUE\t", netscape);
         Assert.Contains("\tSAPISID\tsapi1/xyz\n", netscape);
-        Assert.Contains("www.youtube.com\tFALSE\t/\tTRUE\t", netscape);
+        Assert.Contains("m.youtube.com\tFALSE\t/\tTRUE\t", netscape);
         Assert.Contains("\t__Host-GAPS\thostval\n", netscape);
 
         string? auth = YouTubeCookieFormatter.BuildYoutubeAuthorizationHeader(
@@ -267,6 +262,79 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
         Assert.False(unplayable.IsOk);
         Assert.True(unplayable.IsAvailable);
         Assert.Equal("Video unavailable on this client", unplayable.Reason);
+    }
+
+    [Fact]
+    public void FavoriteOutbox_PreservesLatestValueUntilAcknowledgedAndLimitsRetries()
+    {
+        TrackDescriptor track = MakeYtTrack("n", false) with { Id = "nav:n", Section = MediaSection.Navidrome };
+        _db.UpsertTracks([track]);
+        _db.SetTrackFavorite(track.Id, true);
+        long oldId = Assert.Single(_db.GetPendingSyncActions()).Id;
+        _db.SetTrackFavorite(track.Id, false);
+        _db.CompletePendingSyncAction(oldId);
+        PendingSyncAction latest = Assert.Single(_db.GetPendingSyncActions());
+        Assert.Equal("0", latest.PayloadJson);
+        Assert.Equal(latest.Id, _db.GetPendingFavoriteId(track.ExternalId));
+
+        _db.UpsertTracks([track with { IsFavorite = true }]);
+        Assert.False(_db.GetTrackById(track.Id)!.IsFavorite);
+        for (int i = 1; i < 5; i++)
+        {
+            _db.RetryPendingSyncAction(latest.Id);
+            Assert.Equal(i, Assert.Single(_db.GetPendingSyncActions()).RetryCount);
+        }
+        _db.RetryPendingSyncAction(latest.Id);
+        Assert.Empty(_db.GetPendingSyncActions());
+        _db.UpsertTracks([track with { IsFavorite = true }]);
+        Assert.True(_db.GetTrackById(track.Id)!.IsFavorite);
+    }
+
+    [Fact]
+    public void OfflinePlaylistDeletion_RemovesOnlyItsPendingOperations()
+    {
+        PlaylistSummary playlist = new("navpl:offline-1", MediaSection.Navidrome, "offline-1", "Mix",
+            0, TimeSpan.Zero, false, 1);
+        _db.SavePlaylist(playlist);
+        _db.EnqueuePendingSyncAction(PendingActionType.CreatePlaylist, playlist.Id);
+        _db.EnqueuePendingSyncAction(PendingActionType.UpdatePlaylist, playlist.ExternalId);
+        _db.EnqueuePendingSyncAction(PendingActionType.ScrobblePlay, playlist.ExternalId);
+        _db.DeletePlaylist(playlist.Id);
+        Assert.Equal(PendingActionType.ScrobblePlay, Assert.Single(_db.GetPendingSyncActions()).ActionType);
+    }
+
+    [Fact]
+    public void SearchTreatsLikeWildcardsLiterallyAndSortsByInsertionTime()
+    {
+        _db.UpsertTracks([MakeYtTrack("abc", false), MakeYtTrack("a!%_b", false)]);
+        foreach (string query in new[] { "%", "_", "!", "!%_" })
+        {
+            Assert.Equal("a!%_b", Assert.Single(_db.GetTracks(MediaSection.YouTube, searchQuery: query)).ExternalId);
+        }
+        _db.UpsertTracks([MakeYtTrack("abc", true)]);
+        Assert.Equal("a!%_b", _db.GetTracks(MediaSection.YouTube, newestFirst: true)[0].ExternalId);
+    }
+
+    [Fact]
+    public async Task ParallelReadersAndWritersKeepLocalAndServerAffinityIndependentAsync()
+    {
+        TrackDescriptor track = MakeYtTrack("n", false) with { Id = "nav:n", Section = MediaSection.Navidrome };
+        _db.UpsertTracks([track]);
+        await Parallel.ForEachAsync(Enumerable.Range(0, 40), new ParallelOptions { MaxDegreeOfParallelism = 4 },
+            (index, token) =>
+            {
+                _db.RecordListenOutcome(track, ListenEventType.CompletedPlay, 1f);
+                Assert.NotNull(_db.GetTrackById(track.Id));
+                return ValueTask.CompletedTask;
+            });
+        UserTrackAffinity older = new(track.Id, 10, 5, 0.1f, 10);
+        _db.MergeServerAffinities([older]);
+        _db.MergeServerAffinities([older]);
+        UserTrackAffinity merged = _db.GetAllAffinities()[track.Id];
+        Assert.Equal(40, merged.CompletedPlays);
+        Assert.Equal(5, merged.EarlySkips);
+        Assert.Equal(1f, merged.EmaCompletionRatio);
+        Assert.Equal(40, _db.PeekTelemetryOutbox().Count);
     }
 
     private static TrackDescriptor MakeYtTrack(string vid, bool isFavorite) => new(

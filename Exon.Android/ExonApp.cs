@@ -60,6 +60,18 @@ public sealed class ExonApp : Application
         }
     }
 
+    public override void OnTrimMemory(TrimMemory level)
+    {
+        base.OnTrimMemory(level);
+        _services?.CoverArt.TrimMemory();
+    }
+
+    public override void OnTerminate()
+    {
+        _services?.Playback.Dispose();
+        base.OnTerminate();
+    }
+
     private static void InstallGlobalCrashGuards()
     {
         if (_crashHandlersInstalled)
@@ -121,7 +133,16 @@ public sealed class ExonServiceContainer
             AutomaticDecompression = DecompressionMethods.Brotli | DecompressionMethods.GZip,
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-            MaxConnectionsPerServer = 8
+            MaxConnectionsPerServer = 8,
+            PlaintextStreamFilter = (connection, token) =>
+            {
+                Uri? uri = connection.InitialRequestMessage.RequestUri;
+                if (uri?.Scheme == Uri.UriSchemeHttp && global::Android.Security.NetworkSecurityPolicy.Instance?.InvokeIsCleartextTrafficPermitted(uri.Host) != true)
+                {
+                    throw new HttpRequestException("Для подключения к этому серверу требуется HTTPS.");
+                }
+                return ValueTask.FromResult(connection.PlaintextStream);
+            }
         };
         HttpClient = new HttpClient(socketsHandler)
         {
@@ -135,13 +156,15 @@ public sealed class ExonServiceContainer
         WaveformExtractor = new LocalWaveformExtractor(Database);
         CoverArt = new CoverArtLoader(HttpClient, Subsonic, cacheDir);
 
-        Navidrome = new NavidromeSyncService(Database, Subsonic, Companion, HttpClient, filesDir);
+        bool IsWifiConnected()
+        {
+            global::Android.Net.ConnectivityManager? manager = appContext.GetSystemService(Context.ConnectivityService) as global::Android.Net.ConnectivityManager;
+            return manager?.GetNetworkCapabilities(manager.ActiveNetwork)?.HasTransport(global::Android.Net.TransportType.Wifi) == true;
+        }
+
+        Navidrome = new NavidromeSyncService(Database, Subsonic, Companion, HttpClient, filesDir, IsWifiConnected);
         Navidrome.LoadSavedCredentials();
 
-        YouTubeWebViewCookies.CleanupStaleFiles(cacheDir);
-        YouTube = new YouTubeDownloadService(Database, WaveformExtractor, HttpClient, new YtDlpDownloadEngine(appContext, HttpClient), filesDir);
-        YouTubeDownloads = new YouTubeDownloadScheduler(appContext, Database, YouTube);
-        _ = Task.Run(YouTube.CleanUpInterruptedDownloads);
         Playback = new ExonPlaybackController(
             appContext,
             Database,
@@ -150,5 +173,13 @@ public sealed class ExonServiceContainer
             WaveformExtractor,
             CoverArt,
             SmartQueue);
+        Navidrome.TrackLocalPathChanged += Playback.RefreshTrackInActiveQueue;
+        Navidrome.TrackDeleted += Playback.RemoveTrackByIdFromQueue;
+        YouTubeWebViewCookies.CleanupStaleFiles(cacheDir);
+        YouTube = new YouTubeDownloadService(Database, WaveformExtractor, HttpClient, new YtDlpDownloadEngine(appContext, HttpClient), filesDir, () => Playback.CurrentTrack?.Id);
+        YouTube.TrackLocalPathChanged += Playback.RefreshTrackInActiveQueue;
+        YouTube.TrackDeleted += Playback.RemoveTrackByIdFromQueue;
+        YouTubeDownloads = new YouTubeDownloadScheduler(appContext, Database, YouTube);
+        _ = Task.Run(YouTube.CleanUpInterruptedDownloads);
     }
 }

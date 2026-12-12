@@ -41,14 +41,14 @@ internal static class YouTubeWebViewCookies
 {
     private static readonly string[] YouTubeCookieUrls =
     [
-        "https://www.youtube.com",
         "https://m.youtube.com",
+        "https://www.youtube.com",
         "https://youtube.com"
     ];
 
     public static YouTubeCookieSnapshot Capture()
     {
-        List<string?> headers = new(YouTubeCookieUrls.Length);
+        List<(string Host, string? Header)> headers = new(YouTubeCookieUrls.Length);
         try
         {
             CookieManager? manager = CookieManager.Instance;
@@ -56,18 +56,18 @@ internal static class YouTubeWebViewCookies
             {
                 foreach (string url in YouTubeCookieUrls)
                 {
-                    headers.Add(manager.GetCookie(url));
+                    headers.Add((new Uri(url).Host, manager.GetCookie(url)));
                 }
             }
         }
         catch (Exception ex)
         {
-            ExonLog.Warn("YouTube", "WebView CookieManager недоступен для чтения cookies.", ex);
+            ExonLog.Warn("YouTube", "Could not read WebView cookies.", ex);
         }
 
-        Dictionary<string, string> parsed = YouTubeCookieFormatter.ParseCookieHeaders(headers);
+        Dictionary<string, string> parsed = YouTubeCookieFormatter.ParseCookieHeaders(headers.Select(entry => entry.Header));
         bool hasAuth = YouTubeCookieFormatter.HasAuthenticationCookies(parsed);
-        List<Cookie> netCookies = YouTubeCookieFormatter.ToNetCookies(parsed);
+        IReadOnlyList<Cookie> netCookies = YouTubeCookieFormatter.ToNetCookies(headers);
         return new YouTubeCookieSnapshot(parsed, netCookies, hasAuth);
     }
 
@@ -83,7 +83,7 @@ internal static class YouTubeWebViewCookies
 
         Directory.CreateDirectory(cacheDir);
         string path = System.IO.Path.Combine(cacheDir, $"yt-cookies-{Guid.NewGuid():N}.txt");
-        string content = YouTubeCookieFormatter.FormatNetscapeFile(snapshot.RawCookies);
+        string content = YouTubeCookieFormatter.FormatNetscapeFile(snapshot.NetCookies);
         File.WriteAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         return new ExportedCookieFile(path, snapshot.RawCookies.Count, snapshot.HasAuthCookies);
     }
