@@ -696,6 +696,178 @@ public sealed class NavidromeSyncService
         }
     }
 
+    public async Task<TrackUploadResultDto> UploadLocalFileAsync(
+        string localPath,
+        string? targetFileName = null,
+        bool triggerScan = true,
+        CancellationToken ct = default)
+    {
+        if (!IsConfigured)
+            throw new InvalidOperationException("Сначала настройте сервер Navidrome в Настройках.");
+
+        if (string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath))
+            throw new FileNotFoundException("Аудиофайл не найден на устройстве.", localPath);
+
+        string fileName = string.IsNullOrWhiteSpace(targetFileName) ? Path.GetFileName(localPath) : targetFileName;
+        await using var stream = new FileStream(
+            localPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            DOWNLOAD_BUFFER_SIZE,
+            useAsync: true);
+        return await _companion.UploadTrackAsync(fileName, stream, triggerScan, ct).ConfigureAwait(false);
+    }
+
+    public async Task<string> UploadYouTubeTrackToNavidromeAsync(TrackDescriptor track, CancellationToken ct = default)
+    {
+        if (!IsConfigured)
+            return "Сначала настройте сервер Navidrome в Настройках.";
+
+        if (string.IsNullOrWhiteSpace(track.LocalFilePath) || !File.Exists(track.LocalFilePath))
+            return "Локальный аудиофайл трека не найден на устройстве.";
+
+        string ext = Path.GetExtension(track.LocalFilePath);
+        if (string.IsNullOrWhiteSpace(ext))
+            ext = ".opus";
+
+        string rawArtist = track.Artist?.Trim() ?? string.Empty;
+        string rawTitle = string.IsNullOrWhiteSpace(track.Title) ? track.ExternalId : track.Title.Trim();
+        string targetFileName = rawArtist.Length > 0 && !rawArtist.Equals("YouTube", StringComparison.OrdinalIgnoreCase)
+            ? $"{rawArtist} - {rawTitle}{ext}"
+            : $"{rawTitle}{ext}";
+
+        try
+        {
+            SyncStatusChanged?.Invoke($"Отправка в Navidrome: {targetFileName}...");
+            TrackUploadResultDto res = await UploadLocalFileAsync(
+                track.LocalFilePath, targetFileName, triggerScan: true, ct).ConfigureAwait(false);
+            ScheduleDelayedResync();
+            SyncStatusChanged?.Invoke(res.Message);
+            return $"Загружено в Navidrome: {res.SavedFileName}";
+        }
+        catch (HttpRequestException ex)
+        {
+            return FormatUploadHttpError(ex);
+        }
+        catch (Exception ex) when (IsRemoteError(ex, ct))
+        {
+            ExonLog.Warn("Navidrome", "YouTube track upload failed.", ex);
+            return $"Ошибка загрузки в Navidrome: {ex.Message}";
+        }
+    }
+
+    public async Task<(int Uploaded, int Failed, string Summary)> UploadStagedBatchAsync(
+        IReadOnlyList<StagedAudioUpload> files,
+        CancellationToken ct = default)
+    {
+        if (files is null || files.Count == 0)
+            return (0, 0, "Файлы не выбраны.");
+
+        if (!IsConfigured)
+        {
+            CleanupStagedFiles(files);
+            return (0, files.Count, "Сначала настройте сервер Navidrome в Настройках.");
+        }
+
+        int uploaded = 0;
+        int failed = 0;
+        string? lastSaved = null;
+        string? firstError = null;
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            StagedAudioUpload item = files[i];
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                SyncStatusChanged?.Invoke($"Загрузка в Navidrome ({i + 1}/{files.Count}): {item.DisplayFileName}...");
+                bool triggerScan = i == files.Count - 1;
+                TrackUploadResultDto res = await UploadLocalFileAsync(
+                    item.TempFilePath, item.DisplayFileName, triggerScan, ct).ConfigureAwait(false);
+                uploaded++;
+                lastSaved = res.SavedFileName;
+            }
+            catch (HttpRequestException ex)
+            {
+                failed++;
+                firstError ??= FormatUploadHttpError(ex);
+                ExonLog.Warn("Navidrome", $"Upload failed for {item.DisplayFileName}.", ex);
+            }
+            catch (Exception ex) when (IsRemoteError(ex, ct))
+            {
+                failed++;
+                firstError ??= ex.Message;
+                ExonLog.Warn("Navidrome", $"Upload failed for {item.DisplayFileName}.", ex);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(item.TempFilePath))
+                        File.Delete(item.TempFilePath);
+                }
+                catch { }
+            }
+        }
+
+        if (uploaded > 0)
+        {
+            ScheduleDelayedResync();
+        }
+
+        string summary = (uploaded, failed) switch
+        {
+            (0, > 0) => firstError ?? "Не удалось загрузить треки в Navidrome.",
+            (> 0, 0) when uploaded == 1 => $"Загружено в Navidrome: {lastSaved}",
+            (> 0, 0) => $"Загружено в Navidrome: {uploaded} шт.",
+            _ => $"Загружено: {uploaded}, с ошибкой: {failed} ({firstError ?? "см. логи"})."
+        };
+
+        SyncStatusChanged?.Invoke(summary);
+        return (uploaded, failed, summary);
+    }
+
+    private void ScheduleDelayedResync()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(2500).ConfigureAwait(false);
+                if (IsConfigured)
+                    await SyncAllAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ExonLog.Warn("Navidrome", "Delayed resync after upload failed.", ex);
+            }
+        });
+    }
+
+    private static void CleanupStagedFiles(IReadOnlyList<StagedAudioUpload> files)
+    {
+        foreach (StagedAudioUpload item in files)
+        {
+            try
+            {
+                if (File.Exists(item.TempFilePath))
+                    File.Delete(item.TempFilePath);
+            }
+            catch { }
+        }
+    }
+
+    private static string FormatUploadHttpError(HttpRequestException ex) => ex.StatusCode switch
+    {
+        HttpStatusCode.Forbidden => "Сервер запретил загрузку для этого пользователя (проверь EXON_UPLOAD_ALLOWED_USERS).",
+        HttpStatusCode.ServiceUnavailable => "На сервере не настроен каталог EXON_MUSIC_DIR.",
+        HttpStatusCode.RequestEntityTooLarge => "Файл превышает лимит размера на сервере.",
+        HttpStatusCode.BadRequest => "Неподдерживаемый формат файла.",
+        HttpStatusCode.Unauthorized => "Ошибка авторизации на сервере Navidrome/Companion.",
+        _ => $"Ошибка сервера ({(int?)ex.StatusCode ?? 0}): {ex.Message}"
+    };
+
     private static bool IsRemoteError(Exception ex, CancellationToken ct) =>
         !ct.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or IOException
             or InvalidDataException or System.Text.Json.JsonException or SubsonicException;

@@ -20,14 +20,18 @@ public sealed record YouTubeDownloadQueueItem(
     int? Percent,
     int NetworkRetries,
     string Title,
-    bool IsPaused);
+    bool IsPaused,
+    bool IsFailed,
+    string? ErrorMessage);
 
 public sealed class YouTubeDownloadScheduler(
     Context context, ExonClientDatabase database, YouTubeDownloadService downloader)
 {
     internal const string JOB_KEY = "youtube_download_job";
+    internal const string EXTRA_OPEN_YOUTUBE_DOWNLOADS = "com.exon.player.OPEN_YT_DOWNLOADS";
     private const string CHANNEL_ID = "youtube_downloads";
     private const int NOTIFICATION_OFFSET = 10_000;
+    private const int FAILED_NOTIFICATION_OFFSET = 20_000;
     private const int MAX_NETWORK_RETRIES = 2;
     private sealed class DownloadRun
     {
@@ -49,24 +53,79 @@ public sealed class YouTubeDownloadScheduler(
         List<YouTubeDownloadQueueItem> list = new(jobs.Count);
         foreach (YouTubeDownloadJobDetail j in jobs)
         {
-            bool active = !j.IsPaused && _running.ContainsKey(j.Id);
+            bool active = !j.IsPaused && !j.IsFailed && _running.ContainsKey(j.Id);
             _liveProgress.TryGetValue(j.Id, out YouTubeDownloadProgress? prog);
-            string status = j.IsPaused ? context.GetString(Resource.String.youtube_paused) : prog?.Message ?? (active ? context.GetString(Resource.String.youtube_preparing) : (j.Started ? context.GetString(Resource.String.youtube_resuming) : context.GetString(Resource.String.youtube_pending)));
+            string status = j.IsFailed
+                ? (string.IsNullOrWhiteSpace(j.ErrorMessage)
+                    ? context.GetString(Resource.String.youtube_failed_short)
+                    : j.ErrorMessage)
+                : j.IsPaused
+                    ? context.GetString(Resource.String.youtube_paused)
+                    : prog?.Message ?? (active
+                        ? context.GetString(Resource.String.youtube_preparing)
+                        : (j.Started
+                            ? context.GetString(Resource.String.youtube_resuming)
+                            : context.GetString(Resource.String.youtube_pending)));
             list.Add(new YouTubeDownloadQueueItem(
                 j.Id,
                 j.VideoId,
                 (YouTubeDownloadQuality)j.Quality,
                 active,
                 status,
-                prog?.Percent,
+                j.IsFailed ? null : prog?.Percent,
                 j.NetworkRetries,
                 j.Title,
-                j.IsPaused));
+                j.IsPaused,
+                j.IsFailed,
+                j.ErrorMessage));
         }
         return list;
     }
 
     public void CancelJob(int id) => Cancel(id);
+
+    public void DismissFailedJob(int id)
+    {
+        database.RemoveYouTubeJob(id);
+        CancelFailedNotification(id);
+        _liveProgress.TryRemove(id, out _);
+        ExonLog.Info("YouTube", $"Failed download job {id} dismissed by user.");
+        QueueChanged?.Invoke();
+    }
+
+    public bool RetryJob(int id, YouTubeDownloadQuality? newQuality = null)
+    {
+        if (!database.RetryYouTubeJob(id, newQuality is null ? null : (int)newQuality.Value))
+        {
+            return false;
+        }
+
+        CancelFailedNotification(id);
+        ExonLog.Info("YouTube", $"Download job {id} queued for retry{(newQuality is null ? "" : $" ({newQuality})")}.");
+        QueueChanged?.Invoke();
+        ScheduleNextPending();
+        return true;
+    }
+
+    public int RetryAllFailed()
+    {
+        List<int> failedIds = database.GetDetailedPendingYouTubeJobs()
+            .Where(j => j.IsFailed)
+            .Select(j => j.Id)
+            .ToList();
+        int count = database.RetryAllFailedYouTubeJobs();
+        if (count > 0)
+        {
+            foreach (int id in failedIds)
+            {
+                CancelFailedNotification(id);
+            }
+            ExonLog.Info("YouTube", $"Queued {count} failed download(s) for retry.");
+            QueueChanged?.Invoke();
+            ScheduleNextPending();
+        }
+        return count;
+    }
 
     public void PauseJob(int id)
     {
@@ -101,6 +160,7 @@ public sealed class YouTubeDownloadScheduler(
             return false;
         }
 
+        CancelFailedNotification(jobId.Value);
         lock (_scheduleSync)
         {
             IReadOnlyList<PendingYouTubeDownloadJob> pending = database.GetPendingYouTubeJobs();
@@ -110,9 +170,10 @@ public sealed class YouTubeDownloadScheduler(
                 {
                     Schedule(jobId.Value);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    database.RemoveYouTubeJob(jobId.Value);
+                    database.MarkYouTubeJobFailed(jobId.Value, ex.Message);
+                    QueueChanged?.Invoke();
                     throw;
                 }
             }
@@ -268,20 +329,26 @@ public sealed class YouTubeDownloadScheduler(
 
     internal void Cancel(int id)
     {
+        YouTubeDownloadJobDetail? detail = database.GetYouTubeJobDetail(id);
         database.RemoveYouTubeJob(id);
         StopTransfer(id);
+        CancelFailedNotification(id);
         ExonLog.Info("YouTube", $"Download job {id} cancelled by user.");
         QueueChanged?.Invoke();
-        Finished?.Invoke(context.GetString(Resource.String.youtube_canceled));
+        if (detail is not { IsFailed: true })
+        {
+            Finished?.Invoke(context.GetString(Resource.String.youtube_canceled));
+        }
         ScheduleNextPending();
     }
 
-    internal void FailAndCleanupJob(int id, string message)
+    internal void MarkJobFailed(int id, string message)
     {
-        if (database.HasYouTubeJob(id, includePaused: false))
+        if (database.MarkYouTubeJobFailed(id, message))
         {
-            database.RemoveYouTubeJob(id);
             _liveProgress.TryRemove(id, out _);
+            YouTubeDownloadJobDetail? detail = database.GetYouTubeJobDetail(id);
+            PostFailedNotification(id, detail?.Title ?? detail?.VideoId ?? "YouTube", message);
             QueueChanged?.Invoke();
             Finished?.Invoke(message);
         }
@@ -358,6 +425,7 @@ public sealed class YouTubeDownloadScheduler(
                     .ConfigureAwait(false);
                 Volatile.Write(ref runCompleted, 1);
                 _liveProgress.TryRemove(id, out _);
+                CancelFailedNotification(id);
                 QueueChanged?.Invoke();
                 TrackCompleted?.Invoke(track);
                 Finished?.Invoke(track.HasLocalVideo
@@ -367,11 +435,11 @@ public sealed class YouTubeDownloadScheduler(
             }
             catch (YouTubeDownloadBusyException)
             {
-                return database.HasYouTubeJob(id, includePaused: false);
+                return database.HasYouTubeJob(id, includePaused: false, includeFailed: false);
             }
             catch (OperationCanceledException)
             {
-                bool stillPending = database.HasYouTubeJob(id, includePaused: false);
+                bool stillPending = database.HasYouTubeJob(id, includePaused: false, includeFailed: false);
                 scheduleNext = !stillPending;
                 return stillPending;
             }
@@ -389,15 +457,18 @@ public sealed class YouTubeDownloadScheduler(
                 }
 
                 ExonLog.Error("YouTube", $"Download failed for {job.VideoId}, job {id}: {ex.Message}", ex);
-                if (database.HasYouTubeJob(id, includePaused: false))
-                {
-                    database.RemoveYouTubeJob(id);
-                    string message = FindAuthRequired(ex)?.Message
-                        ?? (IsTooManyRequests(ex)
-                            ? context.GetString(Resource.String.youtube_rate_limited)
-                            : IsDiskFull(ex)
-                                ? context.GetString(Resource.String.youtube_no_space)
+                string message = FindAuthRequired(ex)?.Message
+                    ?? (IsTooManyRequests(ex)
+                        ? context.GetString(Resource.String.youtube_rate_limited)
+                        : IsDiskFull(ex)
+                            ? context.GetString(Resource.String.youtube_no_space)
+                            : IsTransientNetworkFailure(ex)
+                                ? context.GetString(Resource.String.youtube_network_failed)
                                 : context.GetString(Resource.String.youtube_failure));
+                if (database.MarkYouTubeJobFailed(id, message))
+                {
+                    YouTubeDownloadJobDetail? detail = database.GetYouTubeJobDetail(id);
+                    PostFailedNotification(id, detail?.Title ?? job.VideoId, message);
                     Finished?.Invoke(message);
                 }
                 scheduleNext = true;
@@ -458,15 +529,10 @@ public sealed class YouTubeDownloadScheduler(
 
     internal Notification BuildNotification(int id, YouTubeDownloadProgress progress)
     {
-        NotificationManager manager = (NotificationManager)context.GetSystemService(Context.NotificationService)!;
-        if (!_channelCreated)
-        {
-            using NotificationChannel channel = new(CHANNEL_ID, context.GetString(Resource.String.youtube_notification_channel), NotificationImportance.Low);
-            manager.CreateNotificationChannel(channel);
-            _channelCreated = true;
-        }
+        EnsureNotificationChannel();
         using Intent open = new(context, typeof(MainActivity));
         open.AddFlags(ActivityFlags.SingleTop | ActivityFlags.ClearTop);
+        open.PutExtra(EXTRA_OPEN_YOUTUBE_DOWNLOADS, true);
         using PendingIntent openIntent = PendingIntent.GetActivity(context, id, open,
             PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
         using Intent cancel = new(context, typeof(CancelYouTubeDownloadReceiver));
@@ -490,6 +556,75 @@ public sealed class YouTubeDownloadScheduler(
             .Build();
     }
 
+    private void EnsureNotificationChannel()
+    {
+        if (_channelCreated)
+        {
+            return;
+        }
+        if (context.GetSystemService(Context.NotificationService) is NotificationManager manager)
+        {
+            using NotificationChannel channel = new(CHANNEL_ID, context.GetString(Resource.String.youtube_notification_channel), NotificationImportance.Low);
+            manager.CreateNotificationChannel(channel);
+            _channelCreated = true;
+        }
+    }
+
+    private void PostFailedNotification(int id, string title, string reason)
+    {
+        try
+        {
+            if (context.GetSystemService(Context.NotificationService) is not NotificationManager manager)
+            {
+                return;
+            }
+
+            EnsureNotificationChannel();
+            using Intent open = new(context, typeof(MainActivity));
+            open.AddFlags(ActivityFlags.SingleTop | ActivityFlags.ClearTop);
+            open.PutExtra(EXTRA_OPEN_YOUTUBE_DOWNLOADS, true);
+            using PendingIntent openIntent = PendingIntent.GetActivity(context, FailedNotificationId(id), open,
+                PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
+
+            using Intent retry = new(context, typeof(RetryYouTubeDownloadReceiver));
+            retry.SetAction($"com.exon.player.RETRY_YT_{id}");
+            retry.PutExtra(JOB_KEY, id);
+            using PendingIntent retryIntent = PendingIntent.GetBroadcast(context, FailedNotificationId(id), retry,
+                PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
+
+            using global::Android.Graphics.Drawables.Icon retryIcon =
+                global::Android.Graphics.Drawables.Icon.CreateWithResource(context, Resource.Drawable.ic_refresh)!;
+            using Notification.Action retryAction = new Notification.Action.Builder(
+                retryIcon, context.GetString(Resource.String.youtube_retry_action), retryIntent).Build();
+
+            using Notification.BigTextStyle style = new Notification.BigTextStyle().BigText(reason)!;
+            using Notification.Builder builder = new(context, CHANNEL_ID);
+            using Notification notification = builder
+                .SetContentTitle($"{context.GetString(Resource.String.youtube_failed_notification_title)}: {title}")!
+                .SetContentText(reason)!
+                .SetStyle(style)!
+                .SetSmallIcon(Resource.Drawable.ic_download)!
+                .SetContentIntent(openIntent)!
+                .SetAutoCancel(true)!
+                .SetOngoing(false)!
+                .AddAction(retryAction)!
+                .Build();
+            manager.Notify(FailedNotificationId(id), notification);
+        }
+        catch (Java.Lang.Exception ex)
+        {
+            ExonLog.Warn("YouTube", $"Could not show failed download notification for job {id}.", ex);
+        }
+    }
+
+    private void CancelFailedNotification(int id)
+    {
+        if (context.GetSystemService(Context.NotificationService) is NotificationManager manager)
+        {
+            manager.Cancel(FailedNotificationId(id));
+        }
+    }
+
     internal void UpdateNotification(int id, YouTubeDownloadProgress progress)
     {
         using Notification notification = BuildNotification(id, progress);
@@ -498,6 +633,7 @@ public sealed class YouTubeDownloadScheduler(
     }
 
     internal static int NotificationId(int jobId) => jobId + NOTIFICATION_OFFSET;
+    internal static int FailedNotificationId(int jobId) => jobId + FAILED_NOTIFICATION_OFFSET;
 }
 
 internal sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T>

@@ -171,7 +171,9 @@ public sealed partial class ExonClientDatabase : IDisposable
                 started INTEGER NOT NULL DEFAULT 0,
                 network_retries INTEGER NOT NULL DEFAULT 0,
                 title TEXT,
-                paused INTEGER NOT NULL DEFAULT 0
+                paused INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT
             );
             """;
         cmd.ExecuteNonQuery();

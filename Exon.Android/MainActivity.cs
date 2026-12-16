@@ -27,6 +27,7 @@ using AndroidX.RecyclerView.Widget;
 using AndroidX.SwipeRefreshLayout.Widget;
 using Exon.Android.Diagnostics;
 using Exon.Android.Playback;
+using Exon.Android.Sections.Navidrome;
 using Exon.Android.Sections.YouTube;
 using Exon.Android.UI.Controls;
 using Exon.Android.UI.Obsidian;
@@ -80,6 +81,8 @@ public sealed partial class MainActivity : AppCompatActivity
     private FrameLayout _miniNext = null!;
     private FrameLayout _quickAction = null!;
     private ImageView _quickIcon = null!;
+    private FrameLayout _btnUpload = null!;
+    private global::AndroidX.Activity.Result.ActivityResultLauncher _audioPickerLauncher = null!;
     private TextView _downloadBadge = null!;
     private ValueAnimator? _searchAnimation;
     private const string STATE_TAB = "tab";
@@ -197,6 +200,9 @@ public sealed partial class MainActivity : AppCompatActivity
         _springs = new SpringDriver();
 
         ConfigureEdgeToEdge();
+        _audioPickerLauncher = RegisterForActivityResult(
+            new global::AndroidX.Activity.Result.Contract.ActivityResultContracts.StartActivityForResult(),
+            new AudioPickerCallback(this))!;
         BuildObsidianLayout();
         OnBackPressedDispatcher.AddCallback(this, new MainBackPressedCallback(this));
         ApplySystemInsetsListener();
@@ -231,6 +237,27 @@ public sealed partial class MainActivity : AppCompatActivity
         }
         _waveformView.SetWaveform(_svc.Playback.CurrentTrackProfile?.WaveformPeaks);
         RefreshAllUi(rebuildPages: true);
+        HandleLaunchIntent(Intent);
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        Intent = intent;
+        HandleLaunchIntent(intent);
+    }
+
+    private void HandleLaunchIntent(Intent? intent)
+    {
+        if (intent?.GetBooleanExtra(YouTubeDownloadScheduler.EXTRA_OPEN_YOUTUBE_DOWNLOADS, false) != true)
+        {
+            return;
+        }
+        intent.RemoveExtra(YouTubeDownloadScheduler.EXTRA_OPEN_YOUTUBE_DOWNLOADS);
+        OpenSectionOrSettingsTab(ObsidianBottomNavBar.TabYouTube);
+        _tabPager.AnimateToPage((int)SubTab.Library);
+        _downloadsExpanded = true;
+        RefreshYouTubeDownloadQueueUi();
     }
 
     protected override void OnSaveInstanceState(Bundle outState)
@@ -565,6 +592,15 @@ public sealed partial class MainActivity : AppCompatActivity
             RefreshYouTubeDownloadQueueUi();
         };
         _topHeader.AddView(_downloadBadge);
+        int uploadTouchSize;
+        (_btnUpload, _, uploadTouchSize) = ObsidianUiFactory.CreateCircleIconButton(
+            this,
+            Resource.Drawable.ic_upload,
+            38,
+            18,
+            contentDescription: GetString(Resource.String.upload_to_navidrome));
+        _btnUpload.Click += (_, _) => LaunchAudioFilePicker();
+        _topHeader.AddView(_btnUpload, new LinearLayout.LayoutParams(uploadTouchSize, uploadTouchSize));
         int actionSize;
         (_quickAction, _quickIcon, actionSize) = ObsidianUiFactory.CreateCircleIconButton(this, Resource.Drawable.ic_refresh, 38, 18);
         _quickAction.Click += async (_, _) =>
@@ -1783,6 +1819,9 @@ public sealed partial class MainActivity : AppCompatActivity
     private void ApplySettingsVisibility()
     {
         bool youtube = !_isSettingsTabActive && _svc.Playback.ActiveSection == MediaSection.YouTube;
+        _btnUpload.Visibility = !_isSettingsTabActive && _svc.Playback.ActiveSection == MediaSection.Navidrome
+            ? ViewStates.Visible
+            : ViewStates.Gone;
         _quickIcon.SetImageResource(youtube ? Resource.Drawable.ic_add : Resource.Drawable.ic_refresh);
         _quickAction.ContentDescription = youtube ? "Скачать по ссылке" :
             _isSettingsTabActive ? "Проверить обновления" : "Синхронизировать";
@@ -2689,6 +2728,10 @@ public sealed partial class MainActivity : AppCompatActivity
         }
         else
         {
+            if (_svc.Navidrome.IsConfigured && !string.IsNullOrWhiteSpace(track.LocalFilePath) && File.Exists(track.LocalFilePath))
+            {
+                actions.Add(("Отправить в Navidrome", Resource.Drawable.ic_upload, () => UploadYouTubeTrackToNavidrome(track)));
+            }
             if (track.HasLocalVideo)
             {
                 actions.Add(("Оставить только звук", Resource.Drawable.ic_headphones, () =>
@@ -3000,6 +3043,88 @@ public sealed partial class MainActivity : AppCompatActivity
                 _onInsets(topBars?.Top ?? 0, navBars?.Bottom ?? 0);
             }
             return insets;
+        }
+    }
+
+    private void LaunchAudioFilePicker()
+    {
+        if (!_svc.Navidrome.IsConfigured)
+        {
+            ShowToast(GetString(Resource.String.upload_navidrome_not_configured));
+            return;
+        }
+
+        using Intent intent = new(Intent.ActionOpenDocument);
+        intent.AddCategory(Intent.CategoryOpenable);
+        intent.SetType("audio/*");
+        intent.PutExtra(Intent.ExtraAllowMultiple, true);
+        intent.PutExtra(Intent.ExtraMimeTypes, new[] { "audio/*", "application/ogg" });
+        _audioPickerLauncher.Launch(Intent.CreateChooser(intent, GetString(Resource.String.upload_select_audio)));
+    }
+
+    private void OnAudioFilesPicked(Intent? data)
+    {
+        List<global::Android.Net.Uri> uris = AudioUploadHelper.ExtractPickerUris(data);
+        if (uris.Count == 0)
+            return;
+
+        ShowToast($"Подготовка загрузки ({uris.Count})...");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                List<StagedAudioUpload> staged = await AudioUploadHelper
+                    .StageUrisToCacheAsync(this, uris, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (staged.Count == 0)
+                {
+                    RunOnUiThread(() => ShowToast("Не удалось прочитать выбранные аудиофайлы"));
+                    return;
+                }
+
+                var (uploaded, _, summary) = await _svc.Navidrome
+                    .UploadStagedBatchAsync(staged, CancellationToken.None)
+                    .ConfigureAwait(false);
+                RunOnUiThread(() =>
+                {
+                    ShowToast(summary);
+                    if (uploaded > 0)
+                        RefreshAllUi(false);
+                });
+            }
+            catch (Exception ex)
+            {
+                ExonLog.Error("Navidrome", "Audio file upload failed.", ex);
+                RunOnUiThread(() => ShowToast($"Ошибка загрузки: {ex.Message}"));
+            }
+        });
+    }
+
+    private void UploadYouTubeTrackToNavidrome(TrackDescriptor track)
+    {
+        ShowToast($"Отправка в Navidrome: {track.Title}...");
+        _ = Task.Run(async () =>
+        {
+            string msg = await _svc.Navidrome
+                .UploadYouTubeTrackToNavidromeAsync(track, CancellationToken.None)
+                .ConfigureAwait(false);
+            RunOnUiThread(() =>
+            {
+                ShowToast(msg);
+                RefreshAllUi(false);
+            });
+        });
+    }
+
+    private sealed class AudioPickerCallback(MainActivity activity)
+        : Java.Lang.Object, global::AndroidX.Activity.Result.IActivityResultCallback
+    {
+        public void OnActivityResult(Java.Lang.Object? result)
+        {
+            if (result is global::AndroidX.Activity.Result.ActivityResult ar && ar.ResultCode == (int)Result.Ok)
+            {
+                activity.OnAudioFilesPicked(ar.Data);
+            }
         }
     }
 

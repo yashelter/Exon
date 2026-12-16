@@ -45,6 +45,12 @@ public sealed record TrackDeleteResultDto(
     bool TriggeredNavidromeScan,
     string Message);
 
+public sealed record TrackUploadResultDto(
+    string SavedFileName,
+    long BytesWritten,
+    bool TriggeredNavidromeScan,
+    string Message);
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     PropertyNameCaseInsensitive = true)]
@@ -53,6 +59,7 @@ public sealed record TrackDeleteResultDto(
 [JsonSerializable(typeof(TelemetryBatchRequest))]
 [JsonSerializable(typeof(CompanionHealthDto))]
 [JsonSerializable(typeof(TrackDeleteResultDto))]
+[JsonSerializable(typeof(TrackUploadResultDto))]
 [JsonSerializable(typeof(List<UserTrackAffinity>))]
 public partial class CompanionJsonContext : JsonSerializerContext
 {
@@ -196,6 +203,32 @@ public sealed class CompanionApiClient
             CompanionJsonContext.Default.TrackDeleteResultDto,
             ct).ConfigureAwait(false))
             ?? new TrackDeleteResultDto(false, false, "Deleted from companion.");
+    }
+
+    public async Task<TrackUploadResultDto> UploadTrackAsync(
+        string fileName,
+        Stream audioStream,
+        bool triggerScan = true,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        ArgumentNullException.ThrowIfNull(audioStream);
+
+        string relativePath = $"/api/v1/tracks/upload?filename={Uri.EscapeDataString(fileName)}&scan={(triggerScan ? "true" : "false")}";
+        using var req = CreateRequest(HttpMethod.Post, relativePath, includeAdminKey: false);
+        using var content = new StreamContent(audioStream, bufferSize: 65_536);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        req.Content = content;
+
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return (await JsonSerializer.DeserializeAsync(
+            stream,
+            CompanionJsonContext.Default.TrackUploadResultDto,
+            ct).ConfigureAwait(false))
+            ?? new TrackUploadResultDto(fileName, 0L, triggerScan, "Uploaded.");
     }
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath, bool includeAdminKey)

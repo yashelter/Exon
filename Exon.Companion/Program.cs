@@ -1,7 +1,9 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Text;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Exon.Companion.Auth;
@@ -19,13 +21,21 @@ app.Run();
 
 public static class CompanionAppFactory
 {
-    private const int MAX_BODY_BYTES = 256 * 1024;
-    private const int MAX_ADMIN_BODY_BYTES = 64 * 1024 * 1024;
+    private const long MAX_BODY_BYTES = 256 * 1024;
+    private const long MAX_ADMIN_BODY_BYTES = 64 * 1024 * 1024;
+    private const long MAX_UPLOAD_BODY_BYTES = 256L * 1024 * 1024;
     private const int MAX_CACHED_TOKENS = 1024;
     private const int REQUESTS_PER_MINUTE = 60;
     private const string ADMIN_PROFILES = "/api/v1/admin/profiles";
+    private const string UPLOAD_TRACK = "/api/v1/tracks/upload";
     private const string SYNC_POLICY = "sync";
     private const string NAV_CLIENT = "Navidrome";
+    private static readonly object UploadMoveLock = new();
+    private static readonly HashSet<string> SupportedUploadExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".flac", ".mp3", ".opus", ".ogg", ".oga", ".m4a", ".m4b", ".aac",
+        ".wav", ".wv", ".alac", ".ape", ".wma", ".aif", ".aiff", ".mka", ".webm"
+    };
 
     public static WebApplication Create(string[] args, IDictionary<string, string?>? configOverrides = null)
     {
@@ -56,6 +66,11 @@ public static class CompanionAppFactory
         builder.Services.AddSingleton(new CompanionRepository(dbPath));
         HashSet<string> allowedUsers = new((builder.Configuration["EXON_DELETE_ALLOWED_USERS"] ?? string.Empty)
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
+        string rawUploadAllowed = builder.Configuration["EXON_UPLOAD_ALLOWED_USERS"] ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(rawUploadAllowed))
+            rawUploadAllowed = builder.Configuration["EXON_DELETE_ALLOWED_USERS"] ?? string.Empty;
+        HashSet<string> uploadAllowedUsers = new(rawUploadAllowed
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
         builder.Services.AddMemoryCache(options => options.SizeLimit = MAX_CACHED_TOKENS);
         builder.Services.AddHttpClient<NavidromeTokenValidator>(ConfigureNavidromeClient);
         builder.Services.AddHttpClient(NAV_CLIENT, ConfigureNavidromeClient);
@@ -75,7 +90,9 @@ public static class CompanionAppFactory
         app.Use(async (context, next) =>
         {
             IHttpMaxRequestBodySizeFeature? body = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
-            long limit = context.Request.Path == ADMIN_PROFILES ? MAX_ADMIN_BODY_BYTES : MAX_BODY_BYTES;
+            long limit = context.Request.Path == ADMIN_PROFILES
+                ? MAX_ADMIN_BODY_BYTES
+                : (context.Request.Path == UPLOAD_TRACK ? MAX_UPLOAD_BODY_BYTES : MAX_BODY_BYTES);
             if (context.Request.ContentLength > limit)
             {
                 context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
@@ -214,14 +231,8 @@ public static class CompanionAppFactory
                     {
                         File.Delete(candidate);
                         deletedFile = true;
-                        try
-                        {
-                            using HttpClient client = httpFactory.CreateClient(NAV_CLIENT);
-                            string scanUrl = $"{navUrl}/rest/startScan.view?u={Uri.EscapeDataString(subUser)}&t={Uri.EscapeDataString(subToken)}&s={Uri.EscapeDataString(subSalt)}&v=1.16.1&c=ExonCompanion&f=json";
-                            using HttpResponseMessage response = await client.GetAsync(scanUrl, ctx.RequestAborted);
-                            triggeredScan = response.IsSuccessStatusCode;
-                        }
-                        catch { }
+                        triggeredScan = await TriggerNavidromeScanAsync(
+                            httpFactory, navUrl, subUser, subToken, subSalt, ctx.RequestAborted);
                     }
                 }
 
@@ -237,7 +248,215 @@ public static class CompanionAppFactory
             return Results.Ok(new TrackDeleteResultDto(deletedFile, triggeredScan, message));
         });
 
+        app.MapPost(UPLOAD_TRACK, async (
+            string? filename,
+            bool? scan,
+            HttpContext ctx,
+            NavidromeTokenValidator auth,
+            IHttpClientFactory httpFactory) =>
+        {
+            string? user = await auth.AuthenticateSubsonicUserAsync(ctx, ctx.RequestAborted);
+            if (user is null)
+                return Results.Unauthorized();
+
+            if (!uploadAllowedUsers.Contains(user))
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+            string? musicRoot = builder.Configuration["EXON_MUSIC_DIR"];
+            if (string.IsNullOrWhiteSpace(musicRoot) || !Directory.Exists(musicRoot))
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+
+            if (!TrySanitizeUploadFileName(filename, out string stem, out string ext, out string validationError))
+                return Results.BadRequest(validationError);
+
+            string fullRoot = Path.GetFullPath(musicRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string tempPath = Path.Combine(fullRoot, $".exon-upload-{Guid.NewGuid():N}.tmp");
+            long totalBytes = 0;
+
+            try
+            {
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(65_536);
+                try
+                {
+                    await using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65_536, useAsync: true))
+                    {
+                        while (true)
+                        {
+                            int read = await ctx.Request.Body.ReadAsync(buffer.AsMemory(0, 65_536), ctx.RequestAborted);
+                            if (read <= 0)
+                                break;
+
+                            totalBytes += read;
+                            if (totalBytes > MAX_UPLOAD_BODY_BYTES)
+                            {
+                                await fs.DisposeAsync();
+                                TryDeleteFile(tempPath);
+                                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+                            }
+
+                            await fs.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+                        }
+
+                        await fs.FlushAsync(ctx.RequestAborted);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                if (totalBytes == 0)
+                {
+                    TryDeleteFile(tempPath);
+                    return Results.BadRequest("Пустой файл.");
+                }
+
+                string targetPath;
+                lock (UploadMoveLock)
+                {
+                    targetPath = ResolveUniqueTargetPath(fullRoot, stem, ext);
+                    File.Move(tempPath, targetPath, overwrite: false);
+                }
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        File.SetUnixFileMode(targetPath,
+                            UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                            UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                    }
+                    catch { }
+                }
+
+                bool shouldScan = scan ?? true;
+                bool triggeredScan = false;
+                if (shouldScan)
+                {
+                    string navUrl = (builder.Configuration["NAVIDROME_INTERNAL_URL"] ?? "http://navidrome:4533").TrimEnd('/');
+                    string subUser = ctx.Request.Headers["X-Subsonic-User"].ToString();
+                    string subToken = ctx.Request.Headers["X-Subsonic-Token"].ToString();
+                    string subSalt = ctx.Request.Headers["X-Subsonic-Salt"].ToString();
+                    triggeredScan = await TriggerNavidromeScanAsync(
+                        httpFactory, navUrl, subUser, subToken, subSalt, ctx.RequestAborted);
+                }
+
+                string savedName = Path.GetFileName(targetPath);
+                string message = triggeredScan
+                    ? $"Загружено на сервер ({savedName}) и запущен скан Navidrome."
+                    : $"Загружено на сервер ({savedName}).";
+                return Results.Ok(new TrackUploadResultDto(savedName, totalBytes, triggeredScan, message));
+            }
+            finally
+            {
+                TryDeleteFile(tempPath);
+            }
+        });
+
         return app;
+    }
+
+    private static async Task<bool> TriggerNavidromeScanAsync(
+        IHttpClientFactory httpFactory,
+        string navUrl,
+        string subUser,
+        string subToken,
+        string subSalt,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(subUser) || string.IsNullOrWhiteSpace(subToken))
+            return false;
+
+        try
+        {
+            using HttpClient client = httpFactory.CreateClient(NAV_CLIENT);
+            string scanUrl = $"{navUrl}/rest/startScan.view?u={Uri.EscapeDataString(subUser)}&t={Uri.EscapeDataString(subToken)}&s={Uri.EscapeDataString(subSalt)}&v=1.16.1&c=ExonCompanion&f=json";
+            using HttpResponseMessage response = await client.GetAsync(scanUrl, ct);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TrySanitizeUploadFileName(string? rawName, out string stem, out string ext, out string error)
+    {
+        stem = string.Empty;
+        ext = string.Empty;
+        error = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            error = "Некорректное имя файла.";
+            return false;
+        }
+
+        string leaf = Path.GetFileName(rawName.Replace('\\', '/')).Trim();
+        ext = Path.GetExtension(leaf).ToLowerInvariant();
+        if (string.IsNullOrEmpty(ext) || !SupportedUploadExtensions.Contains(ext))
+        {
+            error = "Неподдерживаемый формат аудиофайла.";
+            return false;
+        }
+
+        string rawStem = Path.GetFileNameWithoutExtension(leaf);
+        var sb = new StringBuilder(rawStem.Length);
+        bool prevUnderscore = false;
+        foreach (char ch in rawStem)
+        {
+            bool invalid = ch < 0x20 || ch is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*';
+            if (invalid)
+            {
+                if (!prevUnderscore)
+                {
+                    sb.Append('_');
+                    prevUnderscore = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                prevUnderscore = false;
+            }
+        }
+
+        stem = sb.ToString().Trim(' ', '.', '_');
+        if (stem.Length > 160)
+            stem = stem[..160].Trim(' ', '.', '_');
+
+        if (string.IsNullOrWhiteSpace(stem))
+        {
+            error = "Некорректное имя файла.";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string ResolveUniqueTargetPath(string fullRoot, string stem, string ext)
+    {
+        string rootPrefix = fullRoot + Path.DirectorySeparatorChar;
+        for (int index = 1; ; index++)
+        {
+            string fileName = index == 1 ? $"{stem}{ext}" : $"{stem} ({index}){ext}";
+            string candidate = Path.GetFullPath(Path.Combine(fullRoot, fileName));
+            if (!candidate.StartsWith(rootPrefix, StringComparison.Ordinal))
+                throw new InvalidOperationException("Resolved upload path escapes EXON_MUSIC_DIR.");
+
+            if (!File.Exists(candidate))
+                return candidate;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch { }
     }
 
     private static void ConfigureNavidromeClient(HttpClient client)

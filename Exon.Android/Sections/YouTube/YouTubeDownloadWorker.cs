@@ -95,7 +95,7 @@ public sealed class YouTubeDownloadWorker : ListenableWorker
             {
                 Volatile.Write(ref finished, 1);
             }
-            result.Set(ExonApp.Services.Database.HasYouTubeJob(id, includePaused: false)
+            result.Set(ExonApp.Services.Database.HasYouTubeJob(id, includePaused: false, includeFailed: false)
                 ? Result.InvokeRetry()
                 : Result.InvokeSuccess());
         }
@@ -112,8 +112,8 @@ public sealed class YouTubeDownloadWorker : ListenableWorker
                     || (ex as Java.Lang.Throwable)?.Cause is ForegroundServiceStartNotAllowedException);
             string failureMessage = fgDenied
                 ? "Android запретил запуск фоновой загрузки YouTube — откройте приложение для повтора."
-                : "Ошибка фоновой загрузки YouTube — детали в Настройки → Логи.";
-            scheduler.FailAndCleanupJob(id, failureMessage);
+                : "Ошибка фоновой загрузки YouTube — нажмите «Повторить» или откройте Логи.";
+            scheduler.MarkJobFailed(id, failureMessage);
             result.Set(Result.InvokeFailure());
         }
     }

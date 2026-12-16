@@ -101,11 +101,11 @@ public sealed class YouTubeTransferJobService : JobService
         if (parameters.StopReason == (int)global::Android.App.Job.StopReason.User)
         {
             ExonLog.Info("YouTube", $"Download job {parameters.JobId} stopped by user in Android task manager.");
-            ExonApp.Services.YouTubeDownloads.FailAndCleanupJob(parameters.JobId, "Загрузка YouTube остановлена.");
+            ExonApp.Services.YouTubeDownloads.MarkJobFailed(parameters.JobId, "Загрузка YouTube остановлена. Нажмите «Повторить».");
             return false;
         }
 
-        return ExonApp.Services.Database.HasYouTubeJob(parameters.JobId, includePaused: false);
+        return ExonApp.Services.Database.HasYouTubeJob(parameters.JobId, includePaused: false, includeFailed: false);
     }
 
     private async Task RunAsync(

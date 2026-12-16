@@ -393,7 +393,9 @@ public sealed class ObsidianSettingsView : ScrollView
         long coverMb = _svc.CoverArt.CacheBytesUsed / MB;
         long partialMb = _svc.YouTube.GetPartialUsageBytes() / MB;
         int limitGb = _svc.YouTube.GetQuotaLimitGb();
-        int jobs = _svc.YouTubeDownloads.GetQueueSnapshot().Count;
+        var queue = _svc.YouTubeDownloads.GetQueueSnapshot();
+        int activeJobs = queue.Count(j => !j.IsFailed);
+        int failedJobs = queue.Count - activeJobs;
         bool ytSignedIn = Exon.Android.Sections.YouTube.YouTubeWebViewCookies.HasAuthenticatedSession();
 
         Post(() =>
@@ -418,9 +420,14 @@ public sealed class ObsidianSettingsView : ScrollView
             string ytSession = ytSignedIn
                 ? "Сессия: вход выполнен (yt-dlp)"
                 : "Сессия: гость (YoutubeExplode)";
-            _lblYtStatus.Text = jobs > 0
-                ? $"Кэш: {usedMb} МБ / {limitGb} ГБ · В очереди: {jobs} · {ytSession}"
-                : $"Кэш YouTube: {usedMb} МБ / {limitGb} ГБ · {ytSession}";
+            string queueSummary = (activeJobs, failedJobs) switch
+            {
+                ( > 0, > 0) => $" · В очереди: {activeJobs} · Ошибок: {failedJobs}",
+                ( > 0, 0) => $" · В очереди: {activeJobs}",
+                (0, > 0) => $" · Ошибок: {failedJobs}",
+                _ => string.Empty
+            };
+            _lblYtStatus.Text = $"Кэш YouTube: {usedMb} МБ / {limitGb} ГБ{queueSummary} · {ytSession}";
         });
     }
 

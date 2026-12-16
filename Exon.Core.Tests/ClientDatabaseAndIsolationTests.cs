@@ -337,6 +337,66 @@ public sealed class ClientDatabaseAndIsolationTests : IDisposable
         Assert.Equal(40, _db.PeekTelemetryOutbox().Count);
     }
 
+    [Fact]
+    public void FailedYouTubeJobs_ArePreservedAcrossReopen_DoNotBlockQueue_AndCanBeRetried()
+    {
+        int firstId = Assert.IsType<int>(_db.TryCreateYouTubeJob("failVid0001", 3, "Important Video"));
+        int secondId = Assert.IsType<int>(_db.TryCreateYouTubeJob("nextVid0002", 2, "Second Video"));
+        int pausedId = Assert.IsType<int>(_db.TryCreateYouTubeJob("pausVid0003", 1, "Paused Video"));
+        Assert.True(_db.SetYouTubeJobPaused(pausedId, true));
+
+        Assert.NotNull(_db.StartYouTubeJob(firstId));
+        Assert.True(_db.TryRetryYouTubeJob(firstId, 2));
+        Assert.True(_db.MarkYouTubeJobFailed(firstId, "Обрыв сети."));
+
+        // Failed job must not block the pending queue or auto-start on restart.
+        using ExonClientDatabase reopened = new(_tempDbPath);
+        Assert.Equal([new PendingYouTubeDownloadJob(secondId, false)], reopened.GetPendingYouTubeJobs());
+        Assert.Null(reopened.StartYouTubeJob(firstId));
+        Assert.False(reopened.HasYouTubeJob(firstId, includePaused: false, includeFailed: false));
+        Assert.True(reopened.HasYouTubeJob(firstId, includePaused: true, includeFailed: true));
+
+        // Detailed list keeps the failed video with title and error message, ordered after active/pending/paused jobs.
+        IReadOnlyList<YouTubeDownloadJobDetail> detailed = reopened.GetDetailedPendingYouTubeJobs();
+        Assert.Equal(3, detailed.Count);
+        YouTubeDownloadJobDetail failed = detailed[^1];
+        Assert.Equal(firstId, failed.Id);
+        Assert.Equal("failVid0001", failed.VideoId);
+        Assert.Equal("Important Video", failed.Title);
+        Assert.Equal(3, failed.Quality);
+        Assert.True(failed.IsFailed);
+        Assert.Equal("Обрыв сети.", failed.ErrorMessage);
+
+        // Background handoff (updateQuality: false) must not overwrite a failed higher-quality job.
+        Assert.Null(reopened.TryCreateYouTubeJob("failVid0001", 1, null, updateQuality: false));
+        Assert.Equal(3, reopened.GetYouTubeJobDetail(firstId)!.Quality);
+
+        // Retrying with a new quality clears failure state and resets retries.
+        Assert.True(reopened.RetryYouTubeJob(firstId, 2));
+        YouTubeDownloadJobDetail retried = Assert.IsType<YouTubeDownloadJobDetail>(reopened.GetYouTubeJobDetail(firstId));
+        Assert.False(retried.IsFailed);
+        Assert.Null(retried.ErrorMessage);
+        Assert.Equal(0, retried.NetworkRetries);
+        Assert.Equal(2, retried.Quality);
+        Assert.Equal("Important Video", retried.Title);
+
+        // Mark both first and second failed, then bulk retry without unpausing pausedId.
+        Assert.True(reopened.MarkYouTubeJobFailed(firstId, "Err 1"));
+        Assert.True(reopened.MarkYouTubeJobFailed(secondId, "Err 2"));
+        Assert.Equal(2, reopened.RetryAllFailedYouTubeJobs());
+        Assert.Equal(2, reopened.GetPendingYouTubeJobs().Count);
+        Assert.True(reopened.GetYouTubeJobDetail(pausedId)!.IsPaused);
+
+        // Explicit re-enqueue revives a failed job and preserves its existing title when new title is null.
+        Assert.True(reopened.MarkYouTubeJobFailed(firstId, "Err 3"));
+        Assert.Equal(firstId, reopened.TryCreateYouTubeJob("failVid0001", 3, null, updateQuality: true));
+        YouTubeDownloadJobDetail revived = Assert.IsType<YouTubeDownloadJobDetail>(reopened.GetYouTubeJobDetail(firstId));
+        Assert.False(revived.IsFailed);
+        Assert.Null(revived.ErrorMessage);
+        Assert.Equal(3, revived.Quality);
+        Assert.Equal("Important Video", revived.Title);
+    }
+
     private static TrackDescriptor MakeYtTrack(string vid, bool isFavorite) => new(
         TrackDescriptor.MakeId(MediaSection.YouTube, vid),
         MediaSection.YouTube, vid, vid, "Channel", null,

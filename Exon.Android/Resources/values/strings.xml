@@ -37,4 +37,8 @@
     <string name="pause">Пауза</string>
     <string name="play">Воспроизвести</string>
     <string name="back">Назад</string>
+    <string name="navidrome_share_label">Загрузить в Navidrome</string>
+    <string name="upload_to_navidrome">Загрузить в Navidrome</string>
+    <string name="upload_select_audio">Загрузить треки в Navidrome</string>
+    <string name="upload_navidrome_not_configured">Сначала настройте сервер Navidrome в Настройках</string>
 </resources>

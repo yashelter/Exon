@@ -123,6 +123,7 @@ public sealed class ExonServiceContainer
         string cacheDir = appContext.CacheDir?.AbsolutePath ?? Path.Combine(filesDir, "cache");
         Directory.CreateDirectory(filesDir);
         Directory.CreateDirectory(cacheDir);
+        Sections.Navidrome.AudioUploadHelper.SweepStaleUploads(cacheDir);
         ExonLog.Initialize(filesDir);
 
         string dbPath = Path.Combine(filesDir, "exon_client.db");

@@ -36,7 +36,11 @@
     <string name="youtube_downloading">Загрузка...</string>
     <string name="youtube_rate_limited">YouTube ограничил частоту запросов. Повторите попытку позже.</string>
     <string name="youtube_no_space">Недостаточно места для загрузки YouTube.</string>
-    <string name="youtube_failure">Ошибка YouTube — детали в Настройки → Логи.</string>
+    <string name="youtube_network_failed">Обрыв сети. Нажмите «Повторить».</string>
+    <string name="youtube_failure">Ошибка загрузки — нажмите «Повторить» или откройте Логи.</string>
+    <string name="youtube_failed_short">Не удалось скачать</string>
+    <string name="youtube_failed_notification_title">Не удалось скачать</string>
+    <string name="youtube_retry_action">Повторить</string>
     <string name="youtube_notification_channel">Загрузки YouTube</string>
     <string name="youtube_cancel">Отменить</string>
     <string name="youtube_notification_title">Загрузка YouTube</string>

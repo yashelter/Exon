@@ -239,6 +239,12 @@ public sealed class YouTubeEmbeddedBrowserView : LinearLayout
         _webView?.LoadUrl(HOME + "/signin");
     }
 
+    public void OpenVideo(string videoId)
+    {
+        EnsureWebViewCreated();
+        _webView?.LoadUrl($"{HOME}/watch?v={videoId}");
+    }
+
     public void SignOut(Action onComplete)
     {
         DestroyWebView();

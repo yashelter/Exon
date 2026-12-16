@@ -20,7 +20,8 @@ public static class Program
     private const int BATCH_SIZE = 50;
     private static readonly HashSet<string> SupportedAudioExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".flac", ".mp3", ".opus", ".ogg", ".m4a", ".aac", ".wav", ".wv", ".alac", ".ape"
+        ".flac", ".mp3", ".opus", ".ogg", ".oga", ".m4a", ".m4b", ".aac",
+        ".wav", ".wv", ".alac", ".ape", ".wma", ".aif", ".aiff", ".mka", ".webm"
     };
 
     public static async Task<int> Main(string[] args)

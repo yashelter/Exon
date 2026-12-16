@@ -27,6 +27,7 @@ public sealed class ShareReceiverActivity : Activity
 
         string? sharedText = Intent?.GetStringExtra(Intent.ExtraText);
         string? videoId = YouTubeDownloadService.TryExtractVideoId(sharedText);
+        string? sharedTitle = ExtractSharedTitle(Intent?.GetStringExtra(Intent.ExtraSubject));
 
         if (string.IsNullOrWhiteSpace(videoId))
         {
@@ -53,7 +54,7 @@ public sealed class ShareReceiverActivity : Activity
 
             try
             {
-                bool queued = ExonApp.Services.YouTubeDownloads.Enqueue(videoId, quality);
+                bool queued = ExonApp.Services.YouTubeDownloads.Enqueue(videoId, quality, sharedTitle);
                 string message = queued ? GetString(Resource.String.youtube_queued) : GetString(Resource.String.youtube_already_queued);
                 Toast.MakeText(this, message, ToastLength.Short)?.Show();
             }
@@ -63,5 +64,29 @@ public sealed class ShareReceiverActivity : Activity
                 Toast.MakeText(this, GetString(Resource.String.youtube_failed), ToastLength.Short)?.Show();
             }
         }, Finish);
+    }
+
+    private static string? ExtractSharedTitle(string? subject)
+    {
+        if (string.IsNullOrWhiteSpace(subject))
+        {
+            return null;
+        }
+
+        string cleaned = subject.Trim();
+        if (cleaned.StartsWith("Watch \"", StringComparison.OrdinalIgnoreCase)
+            && cleaned.EndsWith("\" on YouTube", StringComparison.OrdinalIgnoreCase)
+            && cleaned.Length > 19)
+        {
+            cleaned = cleaned[7..^12].Trim();
+        }
+        else if (cleaned.EndsWith(" - YouTube", StringComparison.OrdinalIgnoreCase) && cleaned.Length > 10)
+        {
+            cleaned = cleaned[..^10].Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(cleaned) || cleaned.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : cleaned;
     }
 }

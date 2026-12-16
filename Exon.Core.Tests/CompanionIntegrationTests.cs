@@ -141,6 +141,101 @@ public sealed class CompanionIntegrationTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.TooManyRequests, limit.StatusCode);
     }
 
+    [Fact]
+    public async Task TrackUpload_StreamsToMusicDir_HandlesCollisionsAndSanitization_AndEnforcesPermissionsAsync()
+    {
+        string tempDb = Path.Combine(Path.GetTempPath(), $"companion_up_{Guid.NewGuid():N}.db");
+        string tempMusicDir = Path.Combine(Path.GetTempPath(), $"companion_music_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempMusicDir);
+
+        WebApplication uploadApp = CompanionAppFactory.Create(
+            new[] { "--urls", "http://127.0.0.1:0" },
+            new Dictionary<string, string?>
+            {
+                ["EXON_DB_PATH"] = tempDb,
+                ["EXON_UPLOAD_ALLOWED_USERS"] = "yashelter",
+                ["EXON_MUSIC_DIR"] = tempMusicDir,
+                ["NAVIDROME_AUTH_MODE"] = "AcceptAllForTesting",
+                ["EXON_ADMIN_KEY"] = "secret-gpu-indexer-key"
+            });
+
+        try
+        {
+            await uploadApp.StartAsync();
+            var server = uploadApp.Services.GetRequiredService<IServer>();
+            string baseUrl = server.Features.Get<IServerAddressesFeature>()!.Addresses.First().TrimEnd('/');
+
+            using HttpClient http = new();
+
+            // 1. Non-allowlisted user receives 403 Forbidden
+            CompanionApiClient guestClient = new(http);
+            guestClient.Configure(new SubsonicCredentials(baseUrl, "guest", "pass"), baseUrl);
+            byte[] payload1 = new byte[] { 0x66, 0x4C, 0x61, 0x43, 1, 2, 3, 4 };
+            using (MemoryStream ms = new(payload1))
+            {
+                HttpRequestException denied = await Assert.ThrowsAsync<HttpRequestException>(
+                    () => guestClient.UploadTrackAsync("song.flac", ms, triggerScan: false));
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            }
+
+            // 2. Allowlisted user uploads valid audio directly into root of EXON_MUSIC_DIR
+            CompanionApiClient ownerClient = new(http);
+            ownerClient.Configure(new SubsonicCredentials(baseUrl, "yashelter", "pass"), baseUrl);
+            using (MemoryStream ms = new(payload1))
+            {
+                TrackUploadResultDto ok1 = await ownerClient.UploadTrackAsync("Artist - Track.flac", ms, triggerScan: false);
+                Assert.Equal("Artist - Track.flac", ok1.SavedFileName);
+                Assert.Equal(payload1.Length, ok1.BytesWritten);
+                string saved1 = Path.Combine(tempMusicDir, "Artist - Track.flac");
+                Assert.True(File.Exists(saved1));
+                Assert.Equal(payload1, await File.ReadAllBytesAsync(saved1));
+            }
+
+            // 3. Collision creates numbered copy without overwriting original
+            byte[] payload2 = new byte[] { 0x66, 0x4C, 0x61, 0x43, 9, 8, 7 };
+            using (MemoryStream ms = new(payload2))
+            {
+                TrackUploadResultDto ok2 = await ownerClient.UploadTrackAsync("Artist - Track.flac", ms, triggerScan: false);
+                Assert.Equal("Artist - Track (2).flac", ok2.SavedFileName);
+                Assert.Equal(payload1, await File.ReadAllBytesAsync(Path.Combine(tempMusicDir, "Artist - Track.flac")));
+                Assert.Equal(payload2, await File.ReadAllBytesAsync(Path.Combine(tempMusicDir, "Artist - Track (2).flac")));
+            }
+
+            // 4. Path traversal is stripped to leaf file inside tempMusicDir
+            using (MemoryStream ms = new(payload2))
+            {
+                TrackUploadResultDto sanitized = await ownerClient.UploadTrackAsync("../../evil.mp3", ms, triggerScan: false);
+                Assert.Equal("evil.mp3", sanitized.SavedFileName);
+                Assert.True(File.Exists(Path.Combine(tempMusicDir, "evil.mp3")));
+            }
+
+            // 5. Unsupported extension and empty body are rejected (400 Bad Request)
+            using (MemoryStream ms = new(payload1))
+            {
+                HttpRequestException badExt = await Assert.ThrowsAsync<HttpRequestException>(
+                    () => ownerClient.UploadTrackAsync("malware.exe", ms, triggerScan: false));
+                Assert.Equal(HttpStatusCode.BadRequest, badExt.StatusCode);
+            }
+
+            using (MemoryStream emptyMs = new(Array.Empty<byte>()))
+            {
+                HttpRequestException emptyErr = await Assert.ThrowsAsync<HttpRequestException>(
+                    () => ownerClient.UploadTrackAsync("empty.flac", emptyMs, triggerScan: false));
+                Assert.Equal(HttpStatusCode.BadRequest, emptyErr.StatusCode);
+            }
+        }
+        finally
+        {
+            await uploadApp.StopAsync();
+            await uploadApp.DisposeAsync();
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (File.Exists(tempDb))
+                File.Delete(tempDb);
+            if (Directory.Exists(tempMusicDir))
+                Directory.Delete(tempMusicDir, recursive: true);
+        }
+    }
+
     public async Task DisposeAsync()
     {
         if (_app is not null)
