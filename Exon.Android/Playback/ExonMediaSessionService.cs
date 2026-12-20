@@ -5,6 +5,10 @@ using Android.Content;
 using Android.Content.PM;
 using AndroidX.Concurrent.Futures;
 using AndroidX.Media3.Session;
+using Exon.Android.Diagnostics;
+using Transport = AndroidX.Media3.Common.ForwardingPlayer.InterfaceConsts;
+using PlatformController = Android.Media.Session.MediaController;
+using PlatformState = Android.Media.Session.PlaybackState;
 using Exon.Core.Domain;
 using Google.Common.Util.Concurrent;
 
@@ -26,6 +30,10 @@ namespace Exon.Android.Playback;
 public sealed class ExonMediaSessionService : MediaSessionService
 {
     private const string FAVORITE = "com.exon.player.favorite";
+    private const string HUAWEI_HEALTH = "com.huawei.health";
+    private const string LOG_TAG = "MediaSession";
+    private readonly StateObserver _observer = new();
+    private PlatformController? _platform;
     private static SessionCommand FavoriteCommand => new(FAVORITE, Bundle.Empty!);
     private MediaSession? _mediaSession;
     private ExonPlaybackController _playback = null!;
@@ -139,13 +147,15 @@ public sealed class ExonMediaSessionService : MediaSessionService
 
         _playback = ExonApp.Services.Playback;
         MediaSession.Builder sessionBuilder = new MediaSession.Builder(this, new SessionPlayer(_playback))
-            .SetCallback(new SessionCallback(_playback))!;
+            .SetCallback(new SessionCallback(_playback, PackageManager!))!;
         if (pendingActivity is not null)
         {
             sessionBuilder.SetSessionActivity(pendingActivity);
         }
 
         _mediaSession = sessionBuilder.Build();
+        _platform = new PlatformController(this, _mediaSession!.PlatformToken!);
+        _platform.RegisterCallback(_observer);
         _playback.StateChanged += UpdateFavorite;
         UpdateFavorite();
     }
@@ -167,6 +177,9 @@ public sealed class ExonMediaSessionService : MediaSessionService
 
     public override void OnDestroy()
     {
+        _platform?.UnregisterCallback(_observer);
+        _platform?.Dispose();
+        _platform = null;
         try
         {
             ExonApp.Services.Playback.FlushPersistState();
@@ -182,14 +195,57 @@ public sealed class ExonMediaSessionService : MediaSessionService
         base.OnDestroy();
     }
 
-    private sealed class SessionCallback(ExonPlaybackController playback) : Java.Lang.Object, MediaSession.ICallback
+    private sealed class StateObserver : PlatformController.Callback
+    {
+        private PlatformState? _last;
+
+        public override void OnPlaybackStateChanged(PlatformState? state)
+        {
+            if (state is null || (_last?.State == state.State && _last.Actions == state.Actions))
+            {
+                return;
+            }
+            _last = state;
+            ExonLog.Info(LOG_TAG, $"Android playback state={state.State}, actions={state.Actions}");
+        }
+    }
+
+    private sealed class SessionCallback(ExonPlaybackController playback, PackageManager packages) : Java.Lang.Object, MediaSession.ICallback
     {
         public MediaSession.ConnectionResult OnConnect(MediaSession? session, MediaSession.ControllerInfo? controller)
         {
+            ArgumentNullException.ThrowIfNull(controller);
+            MediaSession.ConnectionResult.AcceptedResultBuilder builder = new(session, controller);
+            bool health = controller.PackageName == HUAWEI_HEALTH &&
+                (controller.IsPackageNameVerified || packages.GetPackagesForUid(controller.Uid)?.Contains(HUAWEI_HEALTH) == true);
+            ExonLog.Info(LOG_TAG, $"Connected package={controller.PackageName}, trusted={controller.IsTrusted}, HuaweiHealth={health}");
+            if (!controller.IsTrusted)
+            {
+                if (health)
+                {
+                    PlayerCommands transport = MediaSession.ConnectionResult.DefaultUntrustedPlayerCommands!.BuildUpon()!
+                        .Add(Transport.CommandPlayPause)!
+                        .Add(Transport.CommandPrepare)!
+                        .Add(Transport.CommandSeekToNext)!
+                        .Add(Transport.CommandSeekToPrevious)!
+                        .Add(Transport.CommandSeekToNextMediaItem)!
+                        .Add(Transport.CommandSeekToPreviousMediaItem)!
+                        .Add(Transport.CommandSeekInCurrentMediaItem)!
+                        .Add(Transport.CommandSeekBack)!
+                        .Add(Transport.CommandSeekForward)!.Build()!;
+                    builder.SetAvailablePlayerCommands(transport);
+                }
+                return builder.Build()!;
+            }
             SessionCommands commands = MediaSession.ConnectionResult.DefaultSessionCommands!.BuildUpon()!
                 .Add(FavoriteCommand)!.Build()!;
-            return new MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
-                .SetAvailableSessionCommands(commands)!.Build()!;
+            return builder.SetAvailableSessionCommands(commands)!.Build()!;
+        }
+
+        public int OnPlayerCommandRequest(MediaSession? session, MediaSession.ControllerInfo? controller, int command)
+        {
+            ExonLog.Info(LOG_TAG, $"Player command={command}, package={controller?.PackageName}");
+            return SessionResult.ResultSuccess;
         }
 
         public IListenableFuture OnCustomCommand(MediaSession? session, MediaSession.ControllerInfo? controller, SessionCommand? command, Bundle? args)
