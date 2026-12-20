@@ -912,11 +912,11 @@ public sealed class ExonPlaybackController : Java.Lang.Object, IPlayerListener
         });
     }
 
-    public void SkipPrevious()
+    public void SkipPrevious(bool restartAfterThreshold = true)
     {
         RunOnMainLooper(() =>
         {
-            if (_player.CurrentPosition > 4_000)
+            if (restartAfterThreshold && _player.CurrentPosition > 4_000)
             {
                 _player.SeekTo(0);
                 if (_activeSection == MediaSection.YouTube && _currentTrack is not null)

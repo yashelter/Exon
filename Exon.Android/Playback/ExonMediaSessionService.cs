@@ -5,6 +5,7 @@ using Android.Content;
 using Android.Content.PM;
 using AndroidX.Concurrent.Futures;
 using AndroidX.Media3.Session;
+using Exon.Core.Domain;
 using Google.Common.Util.Concurrent;
 
 namespace Exon.Android.Playback;
@@ -42,15 +43,59 @@ public sealed class ExonMediaSessionService : MediaSessionService
             .SetDisplayName(favorite ? "Убрать из избранного" : "В избранное")!
             .SetSessionCommand(FavoriteCommand)!
             .Build()!;
-        _mediaSession.SetMediaButtonPreferences([button]);
+        CommandButton previous = new CommandButton.Builder(CommandButton.IconPrevious)
+            .SetDisplayName(GetString(Resource.String.previous_track))!
+            .SetPlayerCommand(ForwardingPlayer.InterfaceConsts.CommandSeekToPrevious)!.Build()!;
+        CommandButton next = new CommandButton.Builder(CommandButton.IconNext)
+            .SetDisplayName(GetString(Resource.String.next_track))!
+            .SetPlayerCommand(ForwardingPlayer.InterfaceConsts.CommandSeekToNext)!.Build()!;
+        _mediaSession.SetMediaButtonPreferences([previous, next, button]);
     }
 
     private sealed class SessionPlayer(ExonPlaybackController playback) : ForwardingPlayer(playback.Player)
     {
+        public override PlayerCommands AvailableCommands
+        {
+            get
+            {
+                PlayerCommands commands = base.AvailableCommands!;
+                if (!playback.IsSmartOrderEnabled || playback.CurrentTrack is null)
+                {
+                    return commands;
+                }
+
+                // ExoPlayer cannot see the next smart batch until it has been appended.
+                return commands.BuildUpon()!.Add(ForwardingPlayer.InterfaceConsts.CommandSeekToNext)!
+                    .Add(ForwardingPlayer.InterfaceConsts.CommandSeekToNextMediaItem)!.Build()!;
+            }
+        }
+
+        public override bool IsCommandAvailable(int command) => AvailableCommands.Contains(command);
         public override void SeekToNext() => playback.SkipNext();
         public override void SeekToNextMediaItem() => playback.SkipNext();
-        public override void SeekToPrevious() => playback.SkipPrevious();
-        public override void SeekToPreviousMediaItem() => playback.SkipPrevious();
+        public override void SeekToPrevious() => playback.SkipPrevious(restartAfterThreshold: false);
+        public override void SeekToPreviousMediaItem() => SeekToPrevious();
+
+        public override void SeekForward()
+        {
+            if (playback.ActiveSection == MediaSection.Navidrome)
+            {
+                SeekToNext();
+                return;
+            }
+            base.SeekForward();
+        }
+
+        public override void SeekBack()
+        {
+            if (playback.ActiveSection == MediaSection.Navidrome)
+            {
+                SeekToPrevious();
+                return;
+            }
+            base.SeekBack();
+        }
+
         public override void SeekTo(long positionMs) => playback.SeekTo(positionMs);
         public override void SeekTo(int index, long positionMs)
         {
